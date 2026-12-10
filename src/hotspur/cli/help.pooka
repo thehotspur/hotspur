@@ -1,0 +1,661 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// The CLI's help: what `hotspur --help`, `hotspur COMMAND --help` and
+//// `hotspur help COMMAND` print.
+////
+//// Every page is data: usage lines, a summary, sections of aligned
+//// entries, and notes. One renderer lays them out to the terminal's width
+//// and colours them with the website's palette: Hotspur orange for the name
+//// and "Usage", amber headings, forest-green command words and leather
+//// placeholders. With colour off it is plain, aligned text.
+
+module help
+
+import crayons
+import pooka/int
+import pooka/list
+import pooka/string
+
+/// One line of a section: what to type, and what it does. An empty summary
+/// shows the usage alone, as in examples.
+class Entry(usage: String, summary: String)
+
+/// A titled group of entries.
+class Section(title: String, entries: List(Entry))
+
+/// A help page.
+class Page(
+  usage: List(String),
+  summary: String,
+  sections: List(Section),
+  notes: List(String)
+)
+
+/// The narrowest and widest a page is laid out, in columns.
+narrowest() -> Int {
+  60
+}
+
+widest() -> Int {
+  100
+}
+
+/// The page for a command, by its words: `["db", "rollback"]`. The empty
+/// list is the overview. Unknown commands have no page.
+page(words: List(String)) -> Option(Page) {
+  match words {
+    [] | ["help"] -> Some(_overview())
+    ["new"] -> Some(
+      Page(
+        ["hotspur new NAME [--api]"],
+        "Create an app in a new directory NAME: an HTML app with views, or a JSON API with --api.",
+        [Section("Options", [Entry("--api", "Create a JSON API app")])],
+        [
+          "The app depends on Hotspur from Hex. Run from a Hotspur checkout, the tool uses that checkout instead.",
+          "Next: cd NAME, then hotspur setup and hotspur serve.",
+        ]
+      )
+    )
+    ["version"] -> Some(
+      Page(
+        ["hotspur version", "hotspur --version"],
+        "Print the version. version also says when a newer release is out; --version prints only the version.",
+        [],
+        [
+          "The check asks GitHub at most once a day. Set HOTSPUR_NO_UPDATE_CHECK=1 to skip it; it is also off when CI is set.",
+        ]
+      )
+    )
+    ["install"] -> Some(
+      Page(
+        ["hotspur install PACKAGE[@VERSION] [OPTIONS]"],
+        "Add a Hex package to the app with pooka add. Options go to pooka add, such as --dev for a package used only by tests.",
+        [],
+        []
+      )
+    )
+    ["setup"] -> Some(
+      Page(
+        ["hotspur setup"],
+        "Download dependencies and create or migrate the development database.",
+        [],
+        ["Spurs listed in [spurs] are synced first."]
+      )
+    )
+    ["serve"] -> Some(
+      Page(
+        ["hotspur serve [-p PORT]"],
+        "Run the app, rebuild it when its code changes, and reload the browser.",
+        [
+          Section(
+            "Options",
+            [
+              Entry(
+                "-p, --port PORT",
+                "Listen on PORT instead of the configured port"
+              )
+            ]
+          ),
+        ],
+        [
+          "The port is 4000 unless config or PORT says otherwise. A build that fails keeps the last good one serving: fix the file and save to try again.",
+        ]
+      )
+    )
+    ["routes"] -> Some(
+      Page(["hotspur routes"], "List the app's routes.", [], [])
+    )
+    ["build"] -> Some(
+      Page(
+        ["hotspur build"],
+        "Build with production settings and stage the release in build/prod, with a start script in build/prod/site.",
+        [],
+        ["Copy build/prod to the server and run site/start."]
+      )
+    )
+    ["openapi"] | ["openapi", "export"] -> Some(
+      Page(
+        ["hotspur openapi export [-o FILE]"],
+        "Write the OpenAPI document of the app's documented routes.",
+        [
+          Section(
+            "Options",
+            [
+              Entry(
+                "-o, --output FILE",
+                "Write to FILE instead of openapi.json"
+              )
+            ]
+          ),
+        ],
+        []
+      )
+    )
+    ["errors"] -> Some(
+      Page(
+        ["hotspur errors"],
+        "Write missing default error pages to priv/static and bring Hotspur's own ones up to date. Pages you have changed are kept.",
+        [],
+        []
+      )
+    )
+    ["secret"] -> Some(
+      Page(
+        ["hotspur secret"],
+        "Print a new signing key for SECRET_KEY_BASE: 64 random bytes as hex.",
+        [],
+        ["Set it in production's environment, or in .env for development."]
+      )
+    )
+    ["generate"] -> Some(
+      Page(
+        ["hotspur generate KIND NAME ..."],
+        "Add code to the app.",
+        [
+          Section(
+            "Kinds",
+            [
+              Entry(
+                "scaffold NAME FIELDS",
+                "A resource: migration, model, controller, views and tests"
+              ),
+              Entry("model NAME KEY FIELDS", "A Norman model and its codec"),
+              Entry("controller NAME", "A controller and its test"),
+            ]
+          ),
+        ],
+        ["Run hotspur generate KIND --help for one kind."]
+      )
+    )
+    ["generate", "scaffold"] -> Some(
+      Page(
+        ["hotspur generate scaffold NAME FIELD:TYPE[:optional] ..."],
+        "Add an HTML resource: a migration, a model, a controller with its views, and tests.",
+        [
+          Section(
+            "Options",
+            [
+              Entry("--pretend", "Show the plan and write nothing"),
+              Entry("--skip", "Keep files that would change"),
+              Entry("--force", "Replace files that would change"),
+            ]
+          ),
+          Section(
+            "Example",
+            [
+              Entry(
+                "hotspur generate scaffold Book title:string summary:text:optional pages:int",
+                ""
+              )
+            ]
+          ),
+        ],
+        [
+          "Types are string, text, int, float, bool and date. A file that exists with different content is a conflict; in a terminal you are asked about each one.",
+        ]
+      )
+    )
+    ["generate", "model"] -> Some(
+      Page(
+        ["hotspur generate model NAME KEY:TYPE [FIELD:TYPE[:optional] ...]"],
+        "Add a Norman model and its codec. KEY is the primary key.",
+        [
+          Section(
+            "Example",
+            [
+              Entry(
+                "hotspur generate model Book isbn:string title:string shelf:references:shelves.id",
+                ""
+              )
+            ]
+          ),
+        ],
+        [
+          "Types are string, text, int, float, bool and date, or field:references:table.key.",
+        ]
+      )
+    )
+    ["generate", "controller"] -> Some(
+      Page(
+        ["hotspur generate controller NAME"],
+        "Add a controller and its test.",
+        [],
+        []
+      )
+    )
+    ["db"] -> Some(
+      Page(
+        ["hotspur db ACTION [OPTIONS]"],
+        "Work with the app's SQLite database.",
+        [
+          Section(
+            "Actions",
+            [
+              Entry("status", "List which migrations have run"),
+              Entry("migrate", "Apply the pending migrations"),
+              Entry(
+                "rollback [--step N]",
+                "Reverse the last migration, or the last N"
+              ),
+              Entry("seed", "Load development data"),
+            ]
+          ),
+          _environment(),
+        ],
+        [_database_note()]
+      )
+    )
+    ["db", "status"] -> Some(
+      Page(
+        ["hotspur db status [--env NAME]"],
+        "List which migrations have run.",
+        [_environment()],
+        [_database_note()]
+      )
+    )
+    ["db", "migrate"] -> Some(
+      Page(
+        ["hotspur db migrate [--env NAME]"],
+        "Apply the pending migrations.",
+        [_environment()],
+        [_database_note()]
+      )
+    )
+    ["db", "rollback"] -> Some(
+      Page(
+        ["hotspur db rollback [--step N] [--env NAME]"],
+        "Reverse the last migration.",
+        [
+          Section(
+            "Options",
+            [
+              Entry("--step N", "Reverse the last N migrations"),
+              Entry(
+                "-e, --env NAME",
+                "development or production; development by default"
+              ),
+            ]
+          ),
+        ],
+        [_database_note()]
+      )
+    )
+    ["db", "seed"] -> Some(
+      Page(
+        ["hotspur db seed"],
+        "Load development data. Seeds never run in production.",
+        [],
+        []
+      )
+    )
+    ["admin"] | ["admin", "install"] | ["admin", "resource"] -> Some(
+      Page(
+        ["hotspur admin install", "hotspur admin resource TABLE"],
+        "Add the admin panel at /admin, from the backoffice spur.",
+        [
+          Section(
+            "Commands",
+            [
+              Entry(
+                "install",
+                "Write src/APP/admin_panel.pooka with the development database's tables, add ADMIN_USER and a generated ADMIN_PASSWORD to .env, and mount the panel"
+              ),
+              Entry("resource TABLE", "Register one more table"),
+            ]
+          ),
+        ],
+        []
+      )
+    )
+    ["auth"] | ["auth", "install"] -> Some(
+      Page(
+        ["hotspur auth install"],
+        "Add accounts with email and password: a migration for the users table, and sign-up, sign-in, sign-out and password reset pages with server-side sessions.",
+        [],
+        ["Run hotspur db migrate afterwards."]
+      )
+    )
+    ["spurs"] -> Some(
+      Page(
+        ["hotspur COMMAND spur ..."],
+        "Spurs are packages made for Hotspur apps, listed in a [spurs] section of pooka.toml.",
+        [_spur_commands()],
+        ["setup, routes, build and serve sync spurs before they start."]
+      )
+    )
+    ["add"] | ["add", "spur"] -> Some(
+      Page(
+        ["hotspur add spur NAME[@VERSION]", "hotspur add spur NAME --path DIR"],
+        "Add a spur to [spurs], sync [dependencies], copy its templates, and show how to use it.",
+        [
+          Section(
+            "Options",
+            [
+              Entry(
+                "-p, --path DIR",
+                "Use the spur in DIR instead of the catalogue"
+              )
+            ]
+          )
+        ],
+        []
+      )
+    )
+    ["new", "spur"] -> Some(
+      Page(
+        ["hotspur new spur NAME"],
+        "Create a spur in a new directory NAME, with a README, a CHANGELOG and a passing test.",
+        [],
+        []
+      )
+    )
+    ["spurs", "sync"] -> Some(
+      Page(
+        ["hotspur spurs sync"],
+        "Bring [dependencies] in line with [spurs].",
+        [],
+        []
+      )
+    )
+    ["spurs", "check"] -> Some(
+      Page(
+        ["hotspur spurs check CATALOGUE"],
+        "Check a spur catalogue file.",
+        [],
+        []
+      )
+    )
+    ["publish"] | ["publish", "spur"] -> Some(
+      Page(
+        ["hotspur publish spur [--dry-run]"],
+        "List this spur's version in the catalogue: run its tests, check its tag is pushed, and open a pull request.",
+        [
+          Section(
+            "Options",
+            [Entry("--dry-run", "Show the catalogue entry and open nothing")]
+          )
+        ],
+        []
+      )
+    )
+    _ -> None
+  }
+}
+
+/// The page a list of arguments asks for: `help WORDS`, `WORDS --help` or
+/// `WORDS -h`. `None` when the arguments do not ask for help.
+asked(args: List(String)) -> Option(List(String)) {
+  match args {
+    [] | ["--help"] | ["-h"] | ["help"] -> Some([])
+    ["help", ..words] -> Some(words)
+    // A group of commands given without one of them shows the group.
+    [group] if group == "admin" || group == "auth" || group == "db" || group == "generate" || group == "spurs" || group == "openapi" || group == "publish" || group == "add" -> Some(
+      [group]
+    )
+    ["add", "spur"] | ["new", "spur"] | ["spurs", "check"] -> Some(args)
+    _ -> match list.reverse(args) {
+      ["--help", ..words] | ["-h", ..words] -> Some(_words(list.reverse(words)))
+      _ -> None
+    }
+  }
+}
+
+/// The lines of `page`, `width` columns wide, coloured when `colour` is
+/// true.
+render(page: Page, width: Int, colour: Bool) -> String {
+  let width = int.clamp(width, narrowest(), widest())
+  // Long usage lines wrap, continuing under the command.
+  let usage = list.index_map(page.usage, fn(line, index) {
+    let label = match index {
+      0 -> "  " + _paint(colour, "Usage", _orange(True)) + "  "
+      _ -> "         "
+    }
+    let lines = _wrap(line, width - 9)
+    list.index_map(lines, fn(part, at) {
+      match at {
+        0 -> label + _usage(part, colour)
+        _ -> "           " + _usage(part, colour)
+      }
+    })
+  })
+  |> list.flatten
+  let summary = _paragraph(page.summary, width, "  ")
+  let column = _column(page.sections)
+  let sections = list.flat_map(page.sections, fn(section: Section) {
+    list.concat(
+      ["", "  " + _paint(colour, section.title, _amber())],
+      list.flat_map(section.entries, fn(entry: Entry) {
+        _entry(entry, column, width, colour)
+      })
+    )
+  })
+  let notes = list.flat_map(page.notes, fn(note) {
+    ["", .._paragraph(note, width, "  ")]
+  })
+  string.join(
+    list.flatten([[""], usage, [""], summary, sections, notes, [""]]),
+    "\n"
+  )
+}
+
+/// The overview's first line: the name, version and what Hotspur is.
+banner(version: String, colour: Bool) -> String {
+  "\n  " + _paint(colour, "Hotspur", _orange(True)) + " " + _paint(
+    colour,
+    version,
+    _leather()
+  ) + "  A web framework for Pooka on Whiplash"
+}
+
+/// What `hotspur --help` prints: the banner and the overview.
+overview(version: String, width: Int, colour: Bool) -> String {
+  banner(version, colour) + "\n" + render(_overview(), width, colour)
+}
+
+/// The words of a command, without options.
+_words(args: List(String)) -> List(String) {
+  list.filter(args, fn(word) { !string.starts_with(word, "-") })
+  |> list.take(2)
+}
+
+_overview() -> Page {
+  Page(
+    ["hotspur COMMAND [OPTIONS]"],
+    "Create, serve and build Hotspur apps.",
+    [
+      Section(
+        "Projects",
+        [
+          Entry("new NAME [--api]", "Create an HTML app, or a JSON API"),
+          Entry("setup", "Fetch dependencies, prepare the database"),
+          Entry("install PACKAGE[@VERSION]", "Add a Hex package with pooka add"),
+          Entry("version", "Print the version and check for a newer one"),
+        ]
+      ),
+      Section(
+        "Serving and building",
+        [
+          Entry("serve [-p PORT]", "Run the app and rebuild it on every change"),
+          Entry("routes", "List the app's routes"),
+          Entry("build", "Build and stage a production release"),
+          Entry("openapi export [-o FILE]", "Write the OpenAPI document"),
+          Entry("errors", "Write or refresh the default error pages"),
+          Entry("secret", "Print a new SECRET_KEY_BASE"),
+        ]
+      ),
+      Section(
+        "Generators",
+        [
+          Entry(
+            "generate scaffold NAME FIELDS",
+            "Add a resource with views and tests"
+          ),
+          Entry(
+            "generate model NAME KEY FIELDS",
+            "Add a Norman model and its codec"
+          ),
+          Entry("generate controller NAME", "Add a controller and its test"),
+          Entry("auth install", "Add accounts: sign up, sign in, reset"),
+          Entry("admin install", "Add the admin panel at /admin"),
+          Entry("admin resource TABLE", "Register a table in the admin panel"),
+        ]
+      ),
+      Section(
+        "The database",
+        [
+          Entry("db status", "List which migrations have run"),
+          Entry("db migrate", "Apply the pending migrations"),
+          Entry("db rollback [--step N]", "Reverse the last migrations"),
+          Entry("db seed", "Load development data"),
+        ]
+      ),
+      _spur_commands(),
+    ],
+    [
+      "Run hotspur COMMAND --help for one command. Guides and docs: https://thehotspur.github.io",
+    ]
+  )
+}
+
+_spur_commands() -> Section {
+  Section(
+    "Spurs",
+    [
+      Entry("add spur NAME[@VERSION]", "Add a spur from the catalogue"),
+      Entry("spurs sync", "Bring [dependencies] in line with [spurs]"),
+      Entry("new spur NAME", "Create a spur"),
+      Entry("publish spur [--dry-run]", "List this spur in the catalogue"),
+      Entry("spurs check CATALOGUE", "Check a catalogue file"),
+    ]
+  )
+}
+
+_environment() -> Section {
+  Section(
+    "Options",
+    [
+      Entry(
+        "-e, --env NAME",
+        "development or production; development by default"
+      )
+    ]
+  )
+}
+
+_database_note() -> String {
+  "--env chooses config/NAME.toml. HOTSPUR_DATABASE, when set, replaces the configured database path."
+}
+
+// --- layout --------------------------------------------------------------------
+
+// The usage column fits the widest entry that has a summary, up to 34
+// columns; longer ones put their summary on the next line.
+_column(sections: List(Section)) -> Int {
+  let widths = list.flat_map(sections, fn(section: Section) {
+    list.filter_map(section.entries, fn(entry: Entry) {
+      match entry.summary {
+        "" -> None
+        _ -> Some(string.length(entry.usage))
+      }
+    })
+  })
+  int.min(list.fold(widths, 0, int.max) + 2, 34)
+}
+
+_entry(entry: Entry, column: Int, width: Int, colour: Bool) -> List(String) {
+  let usage = "    " + _usage(entry.usage, colour)
+  let indent = string.repeat(" ", 4 + column)
+  match entry.summary {
+    "" -> [usage]
+    summary -> {
+      let lines = _wrap(summary, int.max(width - 4 - column, 20))
+      match string.length(entry.usage) + 2 <= column {
+        True -> match lines {
+          [first, ..rest] -> [
+            usage + string.repeat(" ", column - string.length(entry.usage)) + first,
+            ..list.map(rest, fn(line) { indent + line })
+          ]
+          [] -> [usage]
+        }
+        False -> [usage, ..list.map(lines, fn(line) { indent + line })]
+      }
+    }
+  }
+}
+
+_paragraph(text: String, width: Int, indent: String) -> List(String) {
+  list.map(_wrap(text, width - string.length(indent)), fn(line) {
+    indent + line
+  })
+}
+
+/// Lines of at most `width` characters, broken between words. A word
+/// longer than the width gets a line of its own.
+_wrap(text: String, width: Int) -> List(String) {
+  let words = list.filter(string.split(text, " "), fn(word) { word != "" })
+  let #(lines, current) = list.fold(
+    words,
+    #([], ""),
+    fn(
+      state: #(List(String), String),
+      word: String,
+    ) {
+      let #(lines, current) = state
+      match current {
+        "" -> #(lines, word)
+        _ -> match string.length(current) + 1 + string.length(word) > width {
+          True -> #([current, ..lines], word)
+          False -> #(lines, current + " " + word)
+        }
+      }
+    }
+  )
+  list.reverse(
+    match current {
+      "" -> lines
+      _ -> [current, ..lines]
+    }
+  )
+}
+
+// --- colour --------------------------------------------------------------------
+
+// Command words in forest green; placeholders, options and values in leather.
+_usage(text: String, colour: Bool) -> String {
+  string.split(text, " ")
+  |> list.map(fn(word) {
+    match _command_word(word) {
+      True -> _paint(colour, word, _forest())
+      False -> _paint(colour, word, _leather())
+    }
+  })
+  |> string.join(" ")
+}
+
+_command_word(word: String) -> Bool {
+  word != "" && list.all(string.to_list(word), fn(c) { c >= 97 && c <= 122 })
+}
+
+_paint(colour: Bool, text: String, style: crayons.Style) -> String {
+  crayons.paint_when(colour, text, style)
+}
+
+_orange(bold: Bool) -> crayons.Style {
+  let style = crayons.style() |> crayons.foreground(crayons.rgb(255, 106, 0))
+  match bold {
+    True -> crayons.bold(style)
+    False -> style
+  }
+}
+
+_amber() -> crayons.Style {
+  crayons.style() |> crayons.foreground(crayons.rgb(255, 182, 72)) |> crayons.bold
+}
+
+_forest() -> crayons.Style {
+  crayons.style() |> crayons.foreground(crayons.rgb(143, 192, 166))
+}
+
+_leather() -> crayons.Style {
+  crayons.style() |> crayons.foreground(crayons.rgb(217, 167, 127))
+}

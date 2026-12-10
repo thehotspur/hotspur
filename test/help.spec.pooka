@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module help_test
+
+import crayons
+import hotspur/cli/help.{Entry, Page, Section}
+import main
+import pooka/list
+import pooka/string
+
+_lines(text: String) -> List(String) {
+  string.split(text, "\n")
+}
+
+// The command words of the overview's entries: `db rollback [--step N]`
+// gives ["db", "rollback"].
+_commands() -> List(List(String)) {
+  let assert Some(overview) = help.page([])
+  list.flat_map(overview.sections, fn(section: Section) {
+    list.map(section.entries, fn(entry: Entry) {
+      list.filter(string.split(entry.usage, " "), fn(word) {
+        word != "" && string.lowercase(word) == word && !string.starts_with(
+          word,
+          "["
+        ) && !string.starts_with(word, "-")
+      })
+    })
+  })
+}
+
+test "every command in the overview has its own page" {
+  let commands = _commands()
+  assert list.length(commands) == 25
+  list.each(commands, fn(words) {
+    let assert Some(_) = help.page(words)
+    Nil
+  })
+}
+
+test "the overview names every section and the version" {
+  let text = help.overview("9.8.7", 80, False)
+  list.each(
+    ["Projects", "Serving and building", "Generators", "The database", "Spurs"],
+    fn(title) { assert string.contains(text, "\n  " + title + "\n") }
+  )
+  assert string.contains(
+    text,
+    "Hotspur 9.8.7  A web framework for Pooka on Whiplash"
+  )
+  assert string.contains(text, "Usage  hotspur COMMAND [OPTIONS]")
+}
+
+test "no line is wider than the terminal" {
+  list.each([60, 80, 100], fn(width) {
+    let pages = [
+      help.overview("0.1.0", width, False),
+      ..list.filter_map(_commands(), fn(words) {
+        _case_page(words, width)
+      })
+    ]
+    list.each(pages, fn(text) {
+      list.each(_lines(text), fn(line) {
+        // An example is one command and may not be broken.
+        assert string.length(line) <= width || !string.contains(
+          string.trim(line),
+          "  "
+        )
+      })
+    })
+  })
+}
+
+_case_page(words: List(String), width: Int) -> Option(String) {
+  match help.page(words) {
+    Some(found) -> Some(help.render(found, width, False))
+    None -> None
+  }
+}
+
+test "summaries in a section start in one column" {
+  let page = Page(
+    ["hotspur demo"],
+    "A page to test.",
+    [
+      Section(
+        "Options",
+        [
+          Entry("-a", "First"),
+          Entry("--longer VALUE", "Second"),
+          Entry("-b", "Third")
+        ]
+      ),
+    ],
+    []
+  )
+  let lines = list.filter(_lines(help.render(page, 80, False)), fn(line) {
+    string.starts_with(line, "    -")
+  })
+  assert list.length(lines) == 3
+  let columns = list.map(lines, fn(line) {
+    let assert Some(#(before, _)) = string.split_once(
+      line,
+      match string.contains(line, "First") {
+        True -> "First"
+        False -> match string.contains(line, "Second") {
+          True -> "Second"
+          False -> "Third"
+        }
+      }
+    )
+    string.length(before)
+  })
+  assert columns == [20, 20, 20]
+}
+
+test "long summaries wrap under their column" {
+  let page = Page(
+    [],
+    "",
+    [
+      Section(
+        "Commands",
+        [
+          Entry(
+            "go",
+            "one two three four five six seven eight nine ten eleven twelve"
+          )
+        ]
+      ),
+    ],
+    []
+  )
+  let lines = list.filter(_lines(help.render(page, 60, False)), fn(line) {
+    string.trim(line) != "" && line != "  Commands"
+  })
+  assert list.length(lines) == 2
+  let assert [first, second] = lines
+  assert string.starts_with(first, "    go  one two")
+  assert string.starts_with(second, "        ")
+  assert string.contains(second, "twelve")
+}
+
+test "an entry wider than the column puts its summary below" {
+  let page = Page(
+    [],
+    "",
+    [Section("Commands", [Entry(string.repeat("x", 40), "What it does")])],
+    []
+  )
+  let lines = list.filter(_lines(help.render(page, 80, False)), fn(line) {
+    string.contains(line, "x") || string.contains(line, "What")
+  })
+  assert lines == [
+    "    " + string.repeat("x", 40),
+    string.repeat(" ", 38) + "What it does"
+  ]
+}
+
+test "widths are kept between the narrowest and widest layout" {
+  let note = string.repeat("word ", 60)
+  let page = Page([], "", [], [note])
+  let narrow = list.map(_lines(help.render(page, 10, False)), string.length)
+  assert list.all(narrow, fn(length) { length <= help.narrowest() })
+  let wide = list.map(_lines(help.render(page, 500, False)), string.length)
+  assert list.all(wide, fn(length) { length <= help.widest() })
+}
+
+test "colour uses the site palette and strips back to the plain page" {
+  let plain = help.overview("0.1.0", 80, False)
+  let coloured = help.overview("0.1.0", 80, True)
+  assert !string.contains(plain, "\u{1b}[")
+  assert crayons.strip(coloured) == plain
+  // Hotspur orange, amber, forest and leather.
+  assert string.contains(coloured, "38;2;255;106;0")
+  assert string.contains(coloured, "38;2;255;182;72")
+  assert string.contains(coloured, "38;2;143;192;166")
+  assert string.contains(coloured, "38;2;217;167;127")
+}
+
+test "help is asked for in four ways" {
+  assert help.asked([]) == Some([])
+  assert help.asked(["--help"]) == Some([])
+  assert help.asked(["-h"]) == Some([])
+  assert help.asked(["help"]) == Some([])
+  assert help.asked(["help", "db", "rollback"]) == Some(["db", "rollback"])
+  assert help.asked(["new", "--help"]) == Some(["new"])
+  assert help.asked(["serve", "-h"]) == Some(["serve"])
+  assert help.asked(["db", "rollback", "--step", "2", "--help"]) == Some(
+    ["db", "rollback"]
+  )
+  assert help.asked(["generate", "scaffold", "Book", "title:string", "--help"]) == Some(
+    ["generate", "scaffold"]
+  )
+}
+
+test "a group alone shows its help, and commands run as before" {
+  assert help.asked(["db"]) == Some(["db"])
+  assert help.asked(["admin"]) == Some(["admin"])
+  assert help.asked(["add", "spur"]) == Some(["add", "spur"])
+  assert help.asked(["serve"]) == None
+  assert help.asked(["db", "migrate"]) == None
+  assert help.asked(["new", "shop"]) == None
+  assert help.asked(["version"]) == None
+}
+
+test "unknown commands have no page and say how to find the commands" {
+  assert help.page(["fly"]) == None
+  assert help.page(["db", "fly"]) == None
+  assert main.command(["fly"]) == Error(
+    "Unknown command: fly. Run hotspur --help to see the commands."
+  )
+  assert main.command(["new"]) == Error(
+    "Name the app: hotspur new NAME [--api]"
+  )
+}

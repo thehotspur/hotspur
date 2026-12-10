@@ -10,6 +10,7 @@ import hotspur/cli/spurs
 import hotspur/cli/admin_generator
 import hotspur/cli/auth_generator
 import hotspur/cli/commands
+import hotspur/cli/help
 import hotspur/config
 import hotspur/development
 import hotspur/errors
@@ -26,14 +27,6 @@ import pooka/list
 import pooka/process
 import pooka/string
 
-_help() -> String {
-  "Usage: hotspur <command>\n\nCommands:\n  new  Create an HTML or JSON API project\n  install  Add a Hex package with pooka add\n  setup  Install dependencies and migrate development SQLite\n  routes  List application routes\n  secret  Print a new SECRET_KEY_BASE\n  errors  Bring the default error pages up to date\n  admin install  Add the admin panel to this app\n  admin resource  Register a table in the admin panel\n  auth install  Add accounts: sign up, sign in, password reset\n  build  Compile production and stage assets\n  serve  Start the generated application\n  generate scaffold  Add an HTML resource\n  generate model  Add a Norman model and codec\n  generate controller  Add a controller and test\n  add spur  Add a spur to this app\n  new spur  Create a spur\n  spurs sync  Update [dependencies] from [spurs]\n  publish spur  List this spur in the catalogue\n  openapi export  Export documented routes\n  db status  List migration state\n  db migrate  Apply SQLite migrations\n  db rollback  Reverse SQLite migrations\n  db seed  Run development seeds\n  version  Print the version and check for a newer release\n\nRun hotspur new --help for options."
-}
-
-_new_help() -> String {
-  "Usage: hotspur new <name> [--api]\n\nOptions:\n  --api  Generate a JSON API project\n  --help Show this help"
-}
-
 /// Parse arguments independently of IO so both command forms can be tested.
 class NewProject(name: String, api: Bool)
 
@@ -48,11 +41,13 @@ command(args: List(String)) -> Result(Option(NewProject), String) {
     ) {
       Ok(parsed) -> match parsed.positionals {
         [name] -> Ok(Some(NewProject(name, parsed.has("api"))))
-        _ -> Error(_new_help())
+        _ -> Error("Name the app: hotspur new NAME [--api]")
       }
       Error(problem) -> Error(arglet.describe(problem))
     }
-    _ -> Error(_help())
+    [word, ..] -> Error(
+      "Unknown command: " + word + ". Run hotspur --help to see the commands."
+    )
   }
 }
 
@@ -64,18 +59,40 @@ main() -> Nil {
     ["setup"] | ["routes"] | ["build"] | ["serve", ..] -> _sync_spurs()
     _ -> Nil
   }
+  match help.asked(args) {
+    Some(words) -> _help(words)
+    None -> _run(args)
+  }
+}
+
+// Help for a command, or for its first word when the rest are arguments.
+_help(words: List(String)) -> Nil {
+  let width = match io.columns() {
+    Some(columns) -> columns
+    None -> 80
+  }
+  let colour = terminal.colour()
+  match words {
+    [] -> io.println(help.overview(version.current(), width, colour))
+    _ -> match help.page(words) {
+      Some(page) -> io.println(help.render(page, width, colour))
+      None -> match help.page(list.take(words, 1)) {
+        Some(page) -> io.println(help.render(page, width, colour))
+        None -> _fail(
+          "Unknown command: " + string.join(words, " ") + ". Run hotspur --help to see the commands."
+        )
+      }
+    }
+  }
+}
+
+_run(args: List(String)) -> Nil {
   match args {
     ["--version"] | ["-V"] -> io.println(version.line())
     ["version"] -> {
       io.println(version.line())
       _update_notice()
     }
-    ["version", "--help"] -> _usage(
-      "version\n\nPrints the version and says if a newer release is out. hotspur --version prints only the version.\nSet HOTSPUR_NO_UPDATE_CHECK=1 to skip the check."
-    )
-    ["new", "spur", "--help"] | ["add", "spur", "--help"] | ["add", "--help"] -> _usage(
-      "new spur NAME\n       hotspur add spur NAME[@VERSION] [--path DIR]\n       hotspur spurs sync\n       hotspur spurs check CATALOGUE\n       hotspur publish spur [--dry-run]"
-    )
     ["new", "spur", name] -> match spurs.new_spur(
       name,
       project.hotspur_dependency()
@@ -112,39 +129,9 @@ main() -> Nil {
     }
     ["publish", "spur"] -> _lines(spurs.publish(False))
     ["publish", "spur", "--dry-run"] -> _lines(spurs.publish(True))
-    ["install", "--help"] -> _usage(
-      "install PACKAGE[@VERSION] [pooka add options]"
-    )
     ["install", package, ..options] -> _report(
       commands.run_pooka(["add", package, ..options]),
       "Installed " + package + "."
-    )
-    ["setup", "--help"] -> _usage("setup")
-    ["routes", "--help"] -> _usage("routes")
-    ["build", "--help"] -> _usage("build")
-    ["db", "--help"] -> _usage("db <migrate|status|seed|rollback>")
-    ["db", "status", "--help"] -> _usage(
-      "db status [--env development|production]" + _environment_help()
-    )
-    ["db", "migrate", "--help"] -> _usage(
-      "db migrate [--env development|production]" + _environment_help()
-    )
-    ["db", "seed", "--help"] -> _usage(
-      "db seed\n\nSeeds load development data and never run in production."
-    )
-    ["db", "rollback", "--help"] -> _usage(
-      "db rollback [--step N] [--env development|production]" + _environment_help()
-    )
-    ["generate", "--help"] -> _usage("generate <scaffold|model|controller>")
-    ["generate", "scaffold", "--help"] -> _usage(
-      "generate scaffold NAME FIELD:TYPE[:optional] ... [--pretend] [--skip|--force]\n\nTypes: string, text, int, float, bool, date.\nExample: hotspur generate scaffold Book title:string summary:text:optional pages:int\n\nA file that exists with different content is a conflict. In a terminal you\nare asked about each one; --skip keeps them, --force replaces them.\n--pretend shows the plan and writes nothing."
-    )
-    ["generate", "controller", "--help"] -> _usage("generate controller NAME")
-    ["openapi", "--help"] | ["openapi", "export", "--help"] -> _usage(
-      "openapi export [-o|--output FILE]"
-    )
-    ["admin", "--help"] | ["admin"] -> io.println(
-      "Usage: hotspur admin install\n       hotspur admin resource TABLE\n\ninstall writes src/<app>/admin_panel.pooka with the development database's tables,\nadds ADMIN_USER and a generated ADMIN_PASSWORD to .env, and mounts the panel at /admin.\nresource registers one more table."
     )
     ["admin", "install"] -> match admin_generator.install() {
       Ok(lines) -> list.each(lines, io.println)
@@ -154,22 +141,13 @@ main() -> Nil {
       Ok(message) -> io.println(terminal.accent(message))
       Error(message) -> _fail(message)
     }
-    ["auth", "--help"] | ["auth"] -> io.println(
-      "Usage: hotspur auth install\n\nAdd accounts with email and password: a migration for the users table, and\nsign-up, sign-in, sign-out and password reset pages wired into application.pooka\nwith server-side sessions. Run hotspur db migrate afterwards."
-    )
     ["auth", "install"] -> match auth_generator.install() {
       Ok(lines) -> list.each(lines, io.println)
       Error(message) -> _fail(message)
     }
-    ["errors", "--help"] -> io.println(
-      "Usage: hotspur errors\n\nWrite missing default error pages to priv/static and rewrite the ones that are\nstill Hotspur's defaults, in the current style. Pages you have changed are kept."
-    )
     ["errors"] -> list.each(errors.refresh(), fn(entry) {
       io.println(entry.path + ": " + entry.action)
     })
-    ["secret", "--help"] -> io.println(
-      "Usage: hotspur secret\n\nPrint a new signing key for SECRET_KEY_BASE: 64 random bytes as hex.\nSet it in production's environment, or in .env for development."
-    )
     ["secret"] -> io.println(config.generate_secret())
     ["setup"] -> _report(commands.setup(), "Development database ready")
     ["routes"] -> _report(commands.routes(), "")
@@ -182,11 +160,7 @@ main() -> Nil {
       "Generated " + name + " controller"
     )
     ["openapi", "export", ..options] -> _openapi_options(options)
-    ["serve", "--help"] | ["serve", "-h"] -> _usage("serve [-p|--port PORT]")
     ["serve", ..options] -> _serve_options(options)
-    ["generate", "model", "--help"] -> io.println(
-      "Usage: hotspur generate model NAME KEY:TYPE [FIELD:TYPE[:optional] ...]\n\nTypes: string, text, int, float, bool, date, or field:references:table.key."
-    )
     ["generate", "model", model, ..fields] -> _report(
       model_generator.generate(model, fields),
       "Generated " + model + " and its Norman codec"
@@ -273,10 +247,7 @@ _scaffold_options(arguments: List(String)) -> Nil {
 
 _new(args: List(String)) -> Nil {
   match command(args) {
-    Ok(None) -> match args {
-      ["new", ..] -> io.println(_new_help())
-      _ -> io.println(_help())
-    }
+    Ok(None) -> _help([])
     Ok(Some(NewProject(name, api))) -> match project.create(name, api) {
       Ok(Nil) -> {
         io.println(terminal.accent("Created") + " " + name)
@@ -339,10 +310,6 @@ _sync_spurs() -> Nil {
     Ok(_) -> Nil
     Error(message) -> _fail(message)
   }
-}
-
-_usage(command: String) -> Nil {
-  io.println(terminal.accent("Usage") + ": hotspur " + command)
 }
 
 // The database commands take the environment whose configuration to use;
@@ -410,10 +377,6 @@ _database(action: String, options: List(String)) -> Nil {
       }
     }
   }
-}
-
-_environment_help() -> String {
-  "\n\n--env chooses config/<env>.toml; the default is development.\nHOTSPUR_DATABASE, when set, replaces the configured database path."
 }
 
 _status(settings: development.Settings) -> Result(Nil, String) {
