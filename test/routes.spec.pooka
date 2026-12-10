@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module routes_test
+
+import hotspur
+import pooka/bit_array
+import pooka/http
+import pooka/httpc
+import pooka/int
+import pooka/json
+import pooka/list
+import pooka/otp
+import pooka/otp/supervisor
+import pooka/string
+import whiplash
+
+test "an application route takes precedence over the development welcome page" {
+  let routes = [hotspur.get("/", fn(_) { http.text(200, "Bookstore") })]
+  let assert Ok(server) = hotspur.start(
+    whiplash.options(0),
+    routes,
+    hotspur.Environment.Development
+  )
+  let url = "http://127.0.0.1:" + int.to_string(server.port)
+  let home = httpc.get(url + "/?source=test")
+  let missing = httpc.get(url + "/missing")
+  whiplash.stop(server)
+
+  let assert Ok(home) = home
+  let assert Ok(missing) = missing
+  assert home.body == <<"Bookstore":utf8>>
+  assert missing.status == 404
+}
+
+test "the framework page is available only in development" {
+  let assert Ok(dev) = hotspur.start(
+    whiplash.options(0),
+    [],
+    hotspur.Environment.Development
+  )
+  let assert Ok(prod) = hotspur.start(
+    whiplash.options(0),
+    [],
+    hotspur.Environment.Production
+  )
+  let welcome = httpc.get("http://127.0.0.1:" + int.to_string(dev.port))
+  let production = httpc.get("http://127.0.0.1:" + int.to_string(prod.port))
+  whiplash.stop(dev)
+  whiplash.stop(prod)
+
+  let assert Ok(welcome) = welcome
+  let assert Ok(production) = production
+  assert welcome.status == 200
+  let assert Ok(html) = bit_array.to_string(welcome.body)
+  assert string.contains(html, "Welcome to Hotspur")
+  assert string.contains(html, "data:image/webp;base64,")
+  assert string.contains(html, "<dt>Pooka</dt><dd>")
+  assert string.contains(html, "<dt>Hotspur</dt><dd>0.1.0</dd>")
+  assert string.contains(html, "<dt>Erlang/OTP</dt><dd>")
+  assert !string.contains(html, "{{pooka}}")
+  assert production.status == 404
+}
+
+test "an API listener has no HTML welcome page" {
+  let assert Ok(server) = hotspur.start_api(whiplash.options(0), [])
+  let home = httpc.get("http://127.0.0.1:" + int.to_string(server.port))
+  whiplash.stop(server)
+  let assert Ok(home) = home
+  assert home.status == 404
+}
+
+test "Hotspur attaches application workers to the Whiplash supervisor" {
+  let worker = supervisor.worker("example_worker", fn() {
+    Ok(otp.spawn_link(otp.sleep_forever))
+  })
+  let application = hotspur.Application(
+    [],
+    [],
+    [worker],
+    hotspur.Environment.Test,
+    False
+  )
+  let assert Ok(server) = hotspur.start_application(
+    whiplash.options(0),
+    application
+  )
+  let registered = list.find(supervisor.children(server.tree), fn(child) {
+    child.0 == "example_worker"
+  })
+  whiplash.stop(server)
+  let assert Some(#(_, Some(pid))) = registered
+  assert !otp.is_alive(pid)
+}
+
+test "a documented request schema refuses an invalid body before the action" {
+  let input = json.JObject([
+    #("type", json.JString("object")),
+    #("required", json.JArray([json.JString("title")]))
+  ])
+  let routes = [
+    hotspur.post("/api/books", fn(_) { http.text(201, "created") }).documented(
+      hotspur.Contract("Create", json.JObject([]), Some(input))
+    )
+  ]
+  let request = http.default_request().with_method(http.Post()).with_path(
+    "/api/books"
+  ).with_header("content-type", "application/json")
+  let refused = hotspur.dispatch(
+    routes,
+    hotspur.Environment.Test,
+    request.with_body(<<"{}":utf8>>)
+  )
+  let accepted = hotspur.dispatch(
+    routes,
+    hotspur.Environment.Test,
+    request.with_body(<<"{\"title\":\"Dune\"}":utf8>>)
+  )
+  assert refused.status == 422
+  assert refused.header("content-type") == Some("application/problem+json")
+  assert accepted.status == 201
+}
+
+test "an unknown API path is a JSON problem and an unknown page stays HTML" {
+  let request = http.default_request()
+  let api = hotspur.dispatch(
+    [],
+    hotspur.Environment.Test,
+    request.with_path("/api/nothing")
+  )
+  let asked = hotspur.dispatch(
+    [],
+    hotspur.Environment.Test,
+    request.with_path("/nothing").with_header("accept", "application/json")
+  )
+  let page = hotspur.dispatch(
+    [],
+    hotspur.Environment.Test,
+    request.with_path("/nothing")
+  )
+  assert api.status == 404
+  assert api.header("content-type") == Some("application/problem+json")
+  assert api.text() == Ok(
+    "{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"No route matches GET /api/nothing.\"}"
+  )
+  assert asked.header("content-type") == Some("application/problem+json")
+  assert page.status == 404
+  assert page.header("content-type") == Some("text/html; charset=utf-8")
+}
+
+test "development 404s suggest close routes for the requested method" {
+  let routes = [
+    hotspur.get("/posts/:slug", fn(_) { http.text(200, "post") }),
+    hotspur.post("/post/:slug", fn(_) { http.text(201, "created") }),
+    hotspur.get("/users/:id", fn(_) { http.text(200, "user") })
+  ]
+  let request = http.default_request().with_path("/post/hello-world")
+  let response = hotspur.dispatch(
+    routes,
+    hotspur.Environment.Development,
+    request
+  )
+  let assert Ok(html) = response.text()
+  assert response.status == 405
+  assert response.header("allow") == Some("POST")
+  assert string.contains(html, "Method not allowed")
+
+  let request = request.with_path("/postz/hello-world")
+  let response = hotspur.dispatch(
+    routes,
+    hotspur.Environment.Development,
+    request
+  )
+  let assert Ok(html) = response.text()
+  assert response.status == 404
+  assert response.header("allow") == None
+  assert string.contains(html, "Route not found")
+  assert string.contains(html, "GET /posts/:slug")
+  assert !string.contains(html, "POST /post/:slug")
+  assert !string.contains(html, "GET /users/:id")
+  assert response.header("cache-control") == Some("no-store")
+
+  let production = hotspur.dispatch(
+    routes,
+    hotspur.Environment.Production,
+    request
+  )
+  let assert Ok(html) = production.text()
+  assert production.status == 404
+  assert !string.contains(html, "GET /posts/:slug")
+}
+
+test "405 Allow names every matching method once and production JSON omits development details" {
+  let routes = [
+    hotspur.get("/api/posts/:slug", fn(_) { http.text(200, "found") }),
+    hotspur.get("/api/posts/:id", fn(_) { http.text(200, "shadowed") }),
+    hotspur.post("/api/posts/:slug", fn(_) { http.text(201, "created") })
+  ]
+  let request = http.default_request().with_path("/api/posts/one").with_method(
+    http.Delete()
+  )
+  let development = hotspur.dispatch(
+    routes,
+    hotspur.Environment.Development,
+    request
+  )
+  let assert Ok(json) = development.text()
+  assert development.status == 405
+  assert development.header("allow") == Some("GET, POST")
+  assert string.contains(json, "\"allowed_methods\":[\"GET\",\"POST\"]")
+
+  let production = hotspur.dispatch(
+    routes,
+    hotspur.Environment.Production,
+    request
+  )
+  assert production.status == 405
+  assert production.header("allow") == Some("GET, POST")
+  assert production.text() ==
+  Ok(
+    "{\"type\":\"about:blank\",\"title\":\"Method Not Allowed\",\"status\":405}"
+  )
+
+  let matched = hotspur.dispatch(
+    routes,
+    hotspur.Environment.Development,
+    request.with_method(http.Get())
+  )
+  assert matched.text() == Ok("found")
+}

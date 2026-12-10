@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Decode browser form inputs and protect writes with a same-site token.
+
+module form
+
+import cookiejar/csrf
+import hotspur as app
+import hotspur/context
+import hotspur/diagnostics
+import hotspur/view
+import pooka/bit_array
+import pooka/http
+import pooka/json.{JObject, JString, Json}
+import pooka/list
+import pooka/result
+import pooka/string
+
+/// The fields of a submitted form. A name given twice counts as missing,
+/// so a single-value field cannot be smuggled in twice.
+class Fields(values: List(#(String, String))) {
+  get(name: String) -> String {
+    // Treat duplicate values for a single-value field as invalid input.
+    match list.filter(values, fn(pair) { pair.0 == name }) {
+      [#(_, value)] -> value
+      _ -> ""
+    }
+  }
+}
+
+/// The values and per-field messages passed to form templates.
+view_data(fields: Fields, errors: List(#(String, String))) -> #(Json, Json) {
+  let values = list.map(fields.values, fn(pair) { #(pair.0, JString(pair.1)) })
+  let messages = list.map(fields.values, fn(pair) {
+    let message = match list.key_find(errors, pair.0) {
+      Some(found) -> found
+      None -> ""
+    }
+    #(pair.0, JString(message))
+  })
+  #(JObject(values), JObject(messages))
+}
+
+/// A submission that failed its checks: the fields as sent, and an error
+/// message for each bad field.
+class Invalid(fields: Fields, errors: List(#(String, String)))
+
+/// Combine a typed decoder with the submitted values for error rendering.
+validate(
+  fields: Fields,
+  decode: fn(Fields) -> Result(a, List(#(String, String)))
+) -> Result(a, Invalid) {
+  result.map_error(decode(fields), fn(errors) { Invalid(fields, errors) })
+}
+
+enum ReadError {
+  TooLarge,
+  UnsupportedMedia,
+  Malformed
+}
+
+/// Decode an ordinary form using the default size and field limits.
+read(request: http.Request) -> Result(Fields, Nil) {
+  result.map_error(_read(request, 65536), fn(_) { Nil })
+}
+
+/// Decode and check a browser submission before running the action.
+submit(request: http.Request, action: fn(Fields) -> http.Response) -> http.Response {
+  submit_with_limit(request, 65536, action)
+}
+
+/// `submit`, accepting a body of at most `max_bytes`.
+submit_with_limit(
+  request: http.Request,
+  max_bytes: Int,
+  action: fn(Fields) -> http.Response
+) -> http.Response {
+  match bit_array.byte_size(request.body) > max_bytes {
+    True -> view.error_page(413)
+    False -> match _fields(request.body) {
+      Some(fields) -> action(fields)
+      None -> _submit(request, max_bytes, action)
+    }
+  }
+}
+
+_submit(
+  request: http.Request,
+  max_bytes: Int,
+  action: fn(Fields) -> http.Response
+) -> http.Response {
+  match _read(request, max_bytes) {
+    Error(ReadError.TooLarge) -> view.error_page(413)
+    Error(ReadError.UnsupportedMedia) -> view.error_page(415)
+    Error(ReadError.Malformed) -> view.error_page(400)
+    Ok(fields) -> match allowed(request, fields) {
+      True -> action(fields)
+      False -> view.error_page(403)
+    }
+  }
+}
+
+/// Protect writes under selected path prefixes. Validated fields are shared
+/// with controllers using submit, so each request is only decoded once.
+class ProtectWrites(prefixes: List(String), max_bytes: Int) with app.Middleware {
+  call(request: http.Request, next: fn(http.Request) -> http.Response) -> http.Response {
+    _protect_writes(request, prefixes, max_bytes, False, next)
+  }
+}
+
+/// Protect browser writes and allow a signed POST to use PATCH or DELETE.
+/// Mount this before middleware that needs the effective request method.
+class OverrideWrites(prefixes: List(String), max_bytes: Int) with app.Middleware {
+  call(request: http.Request, next: fn(http.Request) -> http.Response) -> http.Response {
+    _protect_writes(request, prefixes, max_bytes, True, next)
+  }
+}
+
+_protect_writes(
+  request: http.Request,
+  prefixes: List(String),
+  max_bytes: Int,
+  override: Bool,
+  next: fn(http.Request) -> http.Response
+) -> http.Response {
+  let matches = list.any(prefixes, fn(prefix) {
+    request.path == prefix || string.starts_with(request.path, prefix + "/")
+  })
+  match matches && _write_method(request.method) {
+    True -> _submit(request, max_bytes, fn(fields) {
+      let effective = match override && request.method == http.Post() {
+        True -> _override_method(fields)
+        False -> Ok(request.method)
+      }
+      match effective {
+        Ok(method) -> context.scoped(
+          "form_fields",
+          #(request.body, fields),
+          fn() {
+            next(request.with_method(method))
+          }
+        )
+        Error(Nil) -> view.error_page(400)
+      }
+    })
+    False -> next(request)
+  }
+}
+
+_override_method(fields: Fields) -> Result(http.Method, Nil) {
+  match list.filter(fields.values, fn(pair) { pair.0 == "_method" }) {
+    [] -> Ok(http.Post())
+    [#(_, "PATCH")] -> Ok(http.Patch())
+    [#(_, "DELETE")] -> Ok(http.Delete())
+    _ -> Error(Nil)
+  }
+}
+
+_write_method(method: http.Method) -> Bool {
+  match method {
+    http.Post | http.Put | http.Patch | http.Delete -> True
+    _ -> False
+  }
+}
+
+_read(request: http.Request, max_bytes: Int) -> Result(Fields, ReadError) {
+  match bit_array.byte_size(request.body) > max_bytes {
+    True -> Error(ReadError.TooLarge)
+    False -> _decode(request)
+  }
+}
+
+_decode(request: http.Request) -> Result(Fields, ReadError) {
+  let kind = match request.header("content-type") {
+    Some(value) -> match string.split(value, ";") {
+      [kind, ..] -> string.lowercase(string.trim(kind))
+      [] -> ""
+    }
+    None -> ""
+  }
+  match kind {
+    "application/x-www-form-urlencoded" -> {
+      let text = result.map_error(request.text(), fn(_) { ReadError.Malformed })?
+      let pairs = result.map_error(http.parse_query(text), fn(_) {
+        ReadError.Malformed
+      })?
+      match list.length(pairs) > 128 {
+        True -> Error(ReadError.TooLarge)
+        False -> Ok(Fields(pairs))
+      }
+    }
+    _ -> Error(ReadError.UnsupportedMedia)
+  }
+}
+
+/// Reuse the browser's token so opening two forms does not invalidate either.
+token(request: http.Request) -> String {
+  match request.cookie(csrf.cookie_name(request)) {
+    Some(existing) -> match csrf.valid(existing) {
+      True -> existing
+      False -> _token()
+    }
+    _ -> _token()
+  }
+}
+
+/// Set the token's cookie on a response with a form, and keep the page out
+/// of caches.
+protect(request: http.Request, response: http.Response, token: String) -> http.Response {
+  csrf.protect(request, response, token)
+}
+
+/// Check the hidden field against the same-site cookie and reject
+/// cross-origin posts.
+allowed(request: http.Request, fields: Fields) -> Bool {
+  csrf.check(request, Some(fields.get("_csrf")))
+}
+
+// A new token stays the same for the rest of its request, so a page and the
+// parts rendered into it agree. It is keyed to the request ID, so a reused
+// handler process never hands it to another request.
+_token() -> String {
+  match diagnostics.request_id() {
+    "" -> _fresh_token()
+    id -> match context.get("form_token") {
+      Some(#(owner, token)) if owner == id -> token
+      _ -> {
+        let token = _fresh_token()
+        let _ = context.put("form_token", #(id, token))
+        token
+      }
+    }
+  }
+}
+
+_fresh_token() -> String {
+  csrf.fresh()
+}
+
+// Only validated fields are shared, and only while this handler runs.
+_fields(body: BitArray) -> Option(Fields) {
+  match context.get("form_fields") {
+    Some(#(owner, fields)) if owner == body -> Some(fields)
+    _ -> None
+  }
+}

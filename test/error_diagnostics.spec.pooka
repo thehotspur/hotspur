@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module error_diagnostics_test
+
+import hotspur as app
+import hotspur/diagnostics
+import pooka/http
+import pooka/string
+import sqliter/error
+
+class Explodes with app.Middleware {
+  call(request: http.Request, next: fn(http.Request) -> http.Response) -> http.Response {
+    let _ = next(request)
+    panic as "middleware-only failure"
+  }
+}
+
+class Forwards with app.Middleware {
+  call(request: http.Request, next: fn(http.Request) -> http.Response) -> http.Response {
+    next(request)
+  }
+}
+
+test "middleware failures name their chain position" {
+  let routes = [
+    app.get("/", fn(_) { http.text(200, "irrelevant") }).named("Home.index")
+  ]
+  let handle = app.handler(
+    app.Application(
+      routes,
+      [Forwards(), Explodes()],
+      [],
+      app.Environment.Development,
+      False
+    )
+  )
+  let response = handle(http.default_request())
+  let assert Ok(html) = response.text()
+  assert response.status == 500
+  assert string.contains(html, "Middleware error")
+  assert string.contains(html, "Middleware 2 failed")
+  assert string.contains(html, "middleware-only failure")
+}
+
+test "controller failures remain controller errors under middleware" {
+  let routes = [app.get("/", fn(_) -> http.Response {
+    panic as "controller-only failure"
+  })]
+  let handle = app.handler(
+    app.Application(
+      routes,
+      [Forwards()],
+      [],
+      app.Environment.Development,
+      False
+    )
+  )
+  let response = handle(http.default_request())
+  let assert Ok(html) = response.text()
+  assert response.status == 500
+  assert string.contains(html, "Controller error")
+  assert !string.contains(html, "Middleware error")
+}
+
+test "database diagnostics use safe explanations and preserve a 503 fallback" {
+  let routes = [
+    app.get("/schema", fn(_) {
+      diagnostics.database(
+        error.local(
+          error.Kind.Sqlite,
+          "query",
+          "no such table: private-schema-token"
+        )
+      )
+    }),
+    app.get("/api/offline", fn(_) {
+      diagnostics.database(
+        error.local(
+          error.Kind.BackendUnavailable,
+          "open",
+          "private-connection-token"
+        )
+      )
+    })
+  ]
+  let request = http.default_request()
+  let development = app.dispatch(
+    routes,
+    app.Environment.Development,
+    request.with_path("/schema")
+  )
+  let assert Ok(html) = development.text()
+  assert development.status == 500
+  assert string.contains(html, "Database error")
+  assert string.contains(html, "Check the migrations")
+  assert !string.contains(html, "private-schema-token")
+
+  let api = app.dispatch(
+    routes,
+    app.Environment.Production,
+    request.with_path("/api/offline")
+  )
+  let assert Ok(json) = api.text()
+  assert api.status == 503
+  assert api.header("cache-control") == Some("no-store")
+  assert string.contains(json, "\"title\":\"Service Unavailable\"")
+  assert !string.contains(json, "private-connection-token")
+  assert !string.contains(json, "Database error")
+}
+
+test "configuration errors show the required key only in development" {
+  let routes = [app.get("/", fn(_) { diagnostics.configuration() })]
+  let request = http.default_request()
+  let local = app.dispatch(routes, app.Environment.Development, request)
+  let live = app.dispatch(routes, app.Environment.Production, request)
+  let assert Ok(page) = local.text()
+  let assert Ok(fallback) = live.text()
+  assert string.contains(page, "Invalid application configuration")
+  assert string.contains(page, "<code>database.path</code>")
+  assert !string.contains(fallback, "database.path")
+}
+
+test "remote failures expose only their safe category in development" {
+  let routes = [
+    app.get("/api/schema", fn(_) {
+      diagnostics.remote_database(
+        diagnostics.RemoteDatabase.PostgreSQL,
+        "missing column"
+      )
+    }),
+    app.get("/api/offline", fn(_) {
+      diagnostics.remote_database(
+        diagnostics.RemoteDatabase.MySQL,
+        "database unavailable"
+      )
+    }),
+    app.get("/api/raw", fn(_) {
+      diagnostics.remote_database(
+        diagnostics.RemoteDatabase.MySQL,
+        "password=private-value"
+      )
+    })
+  ]
+  let request = http.default_request()
+  let development = app.dispatch(
+    routes,
+    app.Environment.Development,
+    request.with_path("/api/schema")
+  )
+  let assert Ok(detail) = development.text()
+  assert development.status == 500
+  assert string.contains(detail, "PostgreSQL could not find a column")
+  assert string.contains(detail, "request_id")
+  let offline = app.dispatch(
+    routes,
+    app.Environment.Production,
+    request.with_path("/api/offline")
+  )
+  assert offline.status == 503
+  let assert Ok(redacted) = offline.text()
+  assert !string.contains(redacted, "MySQL")
+  let assert Ok(sanitized) = app.dispatch(
+    routes,
+    app.Environment.Development,
+    request.with_path("/api/raw")
+  ).text()
+  assert !string.contains(sanitized, "private-value")
+}
+
+test "the development request body panel shows metadata without payloads" {
+  let routes = [app.post("/broken", fn(_) { diagnostics.configuration() })]
+  let request = http.default_request().with_method(http.Post()).with_path(
+    "/broken"
+  )
+    .with_header("content-type", "application/json")
+    .with_body(<<"{\"password\":\"private-body-value\"}":utf8>>)
+  let dev = app.dispatch(routes, app.Environment.Development, request)
+  let prod = app.dispatch(routes, app.Environment.Production, request)
+  let assert Ok(detail) = dev.text()
+  let assert Ok(fallback) = prod.text()
+  assert string.contains(detail, ">Request body</summary>")
+  assert string.contains(detail, "application/json")
+  assert string.contains(detail, "33 bytes")
+  assert !string.contains(detail, "private-body-value")
+  assert !string.contains(fallback, ">Request body</summary>")
+}

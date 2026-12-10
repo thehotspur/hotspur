@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module project_test
+
+import hotspur/cli/project
+import hotspur/cli/version
+import main
+import pooka/list
+import pooka/string
+
+test "new selects the HTML starter unless the API flag is set" {
+  assert main.command(["new", "bookstore"]) == Ok(
+    Some(main.NewProject("bookstore", False))
+  )
+  assert main.command(["new", "bookstore", "--api"]) == Ok(
+    Some(main.NewProject("bookstore", True))
+  )
+  assert main.command(["new", "--api", "bookstore"]) == Ok(
+    Some(main.NewProject("bookstore", True))
+  )
+  assert main.command(["new", "--help"]) == Ok(None)
+}
+
+test "only the HTML starter generates browser assets and a views folder" {
+  let paths = fn(api) {
+    project.files("bookstore", api, None) |> list.map(fn(entry) { entry.0 })
+  }
+  let html = paths(False)
+  let api = paths(True)
+  assert list.contains(html, "assets/css/app.css")
+  assert list.contains(html, "src/bookstore/views/home/index.tuck.html")
+  assert !list.contains(api, "assets/css/app.css")
+  assert !list.contains(api, "src/bookstore/views/home/index.tuck.html")
+  assert list.contains(html, "src/bookstore/controllers/home_controller.pooka")
+  assert list.contains(api, "src/bookstore/controllers/home_controller.pooka")
+  assert !list.contains(html, "src/bookstore/models/book.pooka")
+  assert !list.contains(api, "src/bookstore/models/book.pooka")
+  assert list.contains(html, "priv/migrations/.gitkeep")
+  assert list.contains(api, "priv/migrations/.gitkeep")
+}
+
+test "new rejects a name that escapes the working directory" {
+  let assert Error(_) = project.create("../bookstore", False)
+}
+
+test "a local API starter lists the development tools spur" {
+  let file = fn(api, local, path) {
+    let assert Some(#(_, source)) = list.find(
+      project.files("bookstore", api, local),
+      fn(entry) { entry.0 == path }
+    )
+    source
+  }
+  let local = Some("/work/Hotspur/hotspur")
+  let application = "src/bookstore/application.pooka"
+  assert string.contains(
+    file(True, local, application),
+    "backstage.mount(\"/dev\", \"/docs\", \"bookstore API\", routes.all(), environment)"
+  )
+  assert string.contains(
+    file(True, local, "pooka.toml"),
+    "[spurs]\nbackstage = { path = \"/work/Hotspur/hotspur/../backstage\" }"
+  )
+  // Until spurs are published, a starter from Hex leaves them out.
+  assert !string.contains(file(True, None, application), "backstage")
+  assert !string.contains(file(True, None, "pooka.toml"), "[spurs]")
+  assert !string.contains(file(False, local, application), "backstage")
+  assert !string.contains(file(False, local, "pooka.toml"), "[spurs]")
+}
+
+test "the HTML starter's home page extends a layout that shares the app name" {
+  let files = project.files("bookstore", False, None)
+  let assert Some(#(_, layout)) = list.find(files, fn(entry) {
+    entry.0 == "src/bookstore/views/layouts/app.tuck.html"
+  })
+  let assert Some(#(_, home)) = list.find(files, fn(entry) {
+    entry.0 == "src/bookstore/views/home/index.tuck.html"
+  })
+  let assert Some(#(_, application)) = list.find(files, fn(entry) {
+    entry.0 == "src/bookstore/application.pooka"
+  })
+  assert string.contains(layout, "{% block content %}{% endblock %}")
+  assert string.starts_with(home, "{% extends \"layouts/app.tuck.html\" %}")
+  assert string.contains(application, "server.ViewData(")
+}
+
+test "a project made without a checkout depends on Hotspur from Hex" {
+  let manifest = fn(api) {
+    let assert Some(#(_, source)) = list.find(
+      project.files("bookstore", api, None),
+      fn(entry) { entry.0 == "pooka.toml" }
+    )
+    source
+  }
+  let expected = "\nhotspur = \">= " + version.current() + " and < 0."
+  assert string.contains(manifest(False), expected)
+  assert string.contains(manifest(True), expected)
+  assert !string.contains(manifest(False), "git = ")
+  let local = project.files("bookstore", False, Some("/work/Hotspur/hotspur"))
+  let assert Some(#(_, source)) = list.find(local, fn(entry) {
+    entry.0 == "pooka.toml"
+  })
+  assert string.contains(
+    source,
+    "\nhotspur = { path = \"/work/Hotspur/hotspur\" }\n"
+  )
+}

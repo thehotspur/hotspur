@@ -1,0 +1,175 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# A release tag builds the `hotspur` escript, checks it on every platform
+# with nothing but Erlang, and attaches it and its SHA-256 checksum to the
+# GitHub release. The package itself is published to Hex by hand.
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build and publish
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+          rebar3-version: "3"
+      - uses: peregrinefinch/setup-pooka@v1
+        with:
+          pooka-version: "0.5.0"
+      - name: The tag matches pooka.toml and the CLI
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' pooka.toml)
+          test "$TAG" = "v$version" || { echo "Tag $TAG does not match pooka.toml version $version"; exit 1; }
+          grep -q "\"$version\"" src/hotspur/cli/version.pooka || { echo "src/hotspur/cli/version.pooka is not $version"; exit 1; }
+          grep -Eq "^## $version( |$)" CHANGELOG.md || { echo "CHANGELOG.md has no $version section"; exit 1; }
+      - run: pooka deps download
+      - run: pooka test
+      - run: pooka format --check
+      - name: Export the escript
+        run: |
+          pooka export escript
+          mkdir -p artifacts
+          cp build/hotspur artifacts/hotspur
+          (cd artifacts && sha256sum hotspur > hotspur.sha256)
+          cat artifacts/hotspur.sha256
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: escript
+          path: artifacts/
+
+  check:
+    name: Check ${{ matrix.platform }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-amd64
+          - os: ubuntu-24.04-arm
+            platform: linux-aarch64
+          - os: macos-26
+            platform: macos-aarch64
+          - os: macos-26-intel
+            platform: macos-amd64
+          - os: windows-2025
+            platform: windows-amd64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      HOTSPUR_NO_UPDATE_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+      - name: Download the escript artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name escript --dir downloaded
+      - name: Check the escript with Erlang only (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -eu
+          cd downloaded
+          if command -v sha256sum >/dev/null; then sha256sum -c hotspur.sha256; else shasum -a 256 -c hotspur.sha256; fi
+          bin="$RUNNER_TEMP/Hotspur CLI bin"
+          mkdir -p "$bin"
+          install -m 755 hotspur "$bin/hotspur"
+          export PATH="$bin:$PATH"
+          cd "$RUNNER_TEMP"
+          version=${TAG#v}
+          test "$(hotspur --version)" = "hotspur $version"
+          hotspur --help | grep -q 'Create an HTML or JSON API project'
+          if hotspur not_a_command >/dev/null 2>&1; then echo "an unknown command must fail"; exit 1; fi
+          hotspur new release_smoke >/dev/null
+          grep -qF "hotspur = \">= $version and < " release_smoke/pooka.toml
+          test -f release_smoke/.env
+          test -f release_smoke/src/release_smoke/application.pooka
+          hotspur new release_api --api >/dev/null
+          grep -qF "hotspur = \">= $version and < " release_api/pooka.toml
+      - name: Check the escript with Erlang only (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $expected = (Get-Content downloaded\hotspur.sha256).Split(' ')[0]
+          $actual = (Get-FileHash downloaded\hotspur -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $expected) { throw "checksum mismatch: $actual" }
+          $bin = Join-Path $env:RUNNER_TEMP 'Hotspur CLI bin'
+          New-Item -ItemType Directory -Force -Path $bin | Out-Null
+          Copy-Item .\downloaded\hotspur (Join-Path $bin 'hotspur')
+          @'
+          @echo off
+          escript "%~dp0hotspur" %*
+          '@ | Set-Content -Encoding ascii (Join-Path $bin 'hotspur.cmd')
+          $env:Path = "$bin;$env:Path"
+          Set-Location $env:RUNNER_TEMP
+          $version = $env:TAG.Substring(1)
+          $actual = hotspur --version
+          if ($LASTEXITCODE -ne 0 -or $actual -ne "hotspur $version") { throw "version check failed: $actual" }
+          hotspur --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'help failed' }
+          hotspur new release_smoke | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'new failed' }
+          if (-not (Select-String -SimpleMatch "hotspur = `">= $version and < " release_smoke\pooka.toml)) { throw 'new project does not depend on this release' }
+
+  publish:
+    needs: [build, check]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - name: Download the escript artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name escript --dir artifacts
+      - name: Attach the escript to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          (cd artifacts && sha256sum -c hotspur.sha256)
+          version=${TAG#v}
+          # The release notes are this version's CHANGELOG section.
+          awk -v version="$version" '$0 == "## " version || index($0, "## " version " ") == 1 { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
+          printf '\nInstall or update the command-line tool:\n\n```sh\ncurl -fsSL https://raw.githubusercontent.com/thehotspur/hotspur/main/install.sh | sh\n```\n\nAdd the package to an app:\n\n```sh\npooka add hotspur\n```\n' >> notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/hotspur artifacts/hotspur.sha256 --clobber
+          else
+            gh release create "$TAG" artifacts/hotspur artifacts/hotspur.sha256 --verify-tag --title "Hotspur $TAG" --notes-file notes.md
+          fi

@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Render an application-owned Tuck template as an HTTP response.
+
+module view
+
+import hotspur/context
+import hotspur/diagnostics
+import hotspur/errors
+import pooka/file
+import pooka/http
+import pooka/json.{JArray, JObject, Json}
+import pooka/list
+import pooka/string
+import tuck
+import tuck/error.{TuckError}
+
+// The views folder as one Tuck library, with the files that did not parse.
+class _Library(library: tuck.Library, failures: List(#(String, TuckError)))
+
+/// Render a template with the request's shared view data. Templates in the
+/// same views folder (`src/<app>/views`) can extend and include each other
+/// by their path in it: `{% extends "layouts/app.tuck.html" %}`.
+render(path: String, status: Int, fields: List(#(String, Json))) -> http.Response {
+  _render(path, status, fields)
+}
+
+/// Make `fields` available to every template rendered inside `work`. A
+/// page's own fields win over shared ones with the same name.
+///
+/// ```pooka
+/// module main
+///
+/// import hotspur/view
+/// import pooka/http
+/// import pooka/json.{JString}
+///
+/// main() {
+///   let response = view.sharing([#("app_name", JString("Bookstore"))], fn() {
+///     http.text(200, "Templates rendered here can use app_name")
+///   })
+///   assert response.status == 200
+/// }
+/// ```
+sharing(fields: List(#(String, Json)), work: fn() -> a) -> a {
+  // Inner layers add to what outer layers shared.
+  let outer: List(#(String, Json)) = _shared()
+  context.scoped("view_data", list.concat(outer, fields), work)
+}
+
+/// The view data shared with the current request.
+shared() -> List(#(String, Json)) {
+  _shared()
+}
+
+_render(path: String, status: Int, fields: List(#(String, Json))) -> http.Response {
+  match file.exists(path) {
+    Ok(True) -> {
+      let root = _root(path)
+      let name = string.drop_start(path, string.length(root) + 1)
+      let views = match diagnostics.development() {
+        True -> _load(root)
+        False -> _cached(root, fn() { _load(root) })
+      }
+      let data = _data(fields)
+      match tuck.render_named(views.library, name, JObject(data)) {
+        Ok(html) -> http.html(status, html)
+        // A template that did not parse is missing from the library, so
+        // asking for it fails by name; report why it is missing instead.
+        Error(problem) -> match list.find_map(views.failures, fn(failure) {
+          let #(failed, syntax) = failure
+          match failed == problem.template || string.contains(
+            problem.message,
+            "`" + failed + "`"
+          ) {
+            True -> Some(syntax)
+            False -> None
+          }
+        }) {
+          Some(syntax) -> _template_error(
+            diagnostics.Kind.TemplateSyntax,
+            root,
+            path,
+            syntax,
+            []
+          )
+          None -> {
+            let undefined = string.starts_with(problem.message, "`") &&
+            string.contains(problem.message, "` is not defined")
+            let #(kind, variables) = match undefined {
+              True -> #(
+                diagnostics.Kind.UndefinedVariable,
+                list.take(list.map(data, fn(field) { field.0 }), 25)
+              )
+              False -> #(diagnostics.Kind.TemplateRender, [])
+            }
+            _template_error(kind, root, path, problem, variables)
+          }
+        }
+      }
+    }
+    _ -> diagnostics.reject(diagnostics.Problem(
+      diagnostics.Kind.MissingView,
+      "Hotspur could not read the template at the path below.",
+      Some(diagnostics.Location(path, 0, 0, ""))
+    ))
+  }
+}
+
+// Page fields first, then shared names the page does not set.
+_data(fields: List(#(String, Json))) -> List(#(String, Json)) {
+  let own = list.map(fields, fn(field) { field.0 })
+  list.concat(
+    fields,
+    list.filter(shared(), fn(field) { !list.contains(own, field.0) })
+  )
+}
+
+// Templates under `src/<app>/views/` share that folder; any other template
+// shares its own folder.
+_root(path: String) -> String {
+  match string.split(path, "/views/") {
+    [_] -> match list.reverse(string.split(path, "/")) {
+      [_, ..folders] if folders != [] -> string.join(list.reverse(folders), "/")
+      _ -> "."
+    }
+    parts -> {
+      let assert [_, ..before] = list.reverse(parts)
+      string.join(list.reverse(before), "/views/") + "/views"
+    }
+  }
+}
+
+_load(root: String) -> _Library {
+  let #(templates, failures) = list.fold(
+    _templates(root, ""),
+    #([], []),
+    fn(found, name) {
+      let #(templates, failures) = found
+      let source = match file.read(root + "/" + name) {
+        Ok(text) -> text
+        Error(_) -> ""
+      }
+      let source = match string.ends_with(name, ".tuck.html") && string.contains(
+        source,
+        "<%"
+      ) {
+        True -> _form_tags(source)
+        False -> source
+      }
+      match tuck.parse_named(name, source, _escape(name)) {
+        Ok(template) -> #([#(name, template), ..templates], failures)
+        Error(problem) -> #(templates, [#(name, problem), ..failures])
+      }
+    }
+  )
+  _Library(tuck.Library(list.reverse(templates), [], []), failures)
+}
+
+// These line-oriented Hotspur tags compile to ordinary HTML and escaped
+// Tuck interpolations. Keeping each expansion on one line preserves line
+// numbers in template diagnostics.
+_form_tags(source: String) -> String {
+  let #(_, lines) = list.fold(
+    string.split(source, "\n"),
+    #(False, []),
+    fn(state, line) {
+      let #(raw, lines) = state
+      match string.trim(line) {
+        "{% raw %}" | "{%- raw %}" | "{% raw -%}" | "{%- raw -%}" -> #(
+          True,
+          [line, ..lines]
+        )
+        "{% endraw %}" | "{%- endraw %}" | "{% endraw -%}" | "{%- endraw -%}" -> #(
+          False,
+          [line, ..lines]
+        )
+        "<% form>" | "<% form %>" if !raw -> #(raw, [_form_open(""), ..lines])
+        "<% form patch>" | "<% form patch %>" if !raw -> #(
+          raw,
+          [_form_open("PATCH"), ..lines]
+        )
+        "<% form delete>" | "<% form delete %>" if !raw -> #(
+          raw,
+          [_form_open("DELETE"), ..lines]
+        )
+        "<% endform>" | "<% endform %>" if !raw -> #(raw, ["</form>", ..lines])
+        _ -> #(raw, [line, ..lines])
+      }
+    }
+  )
+  string.join(list.reverse(lines), "\n")
+}
+
+_form_open(method: String) -> String {
+  let override = match method {
+    "" -> ""
+    _ -> "<input type=\"hidden\" name=\"_method\" value=\"" + method + "\">"
+  }
+  "<form method=\"post\" action=\"{{ action }}\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ token }}\">" + override
+}
+
+// HTML views end in `.tuck.html` so editors highlight them as HTML.
+_escape(name: String) -> tuck.Escape {
+  match string.ends_with(name, ".tuck.html") {
+    True -> tuck.Escape.Html
+    False -> tuck.escape_for(name)
+  }
+}
+
+_templates(root: String, prefix: String) -> List(String) {
+  let folder = match prefix {
+    "" -> root
+    _ -> root + "/" + prefix
+  }
+  match file.list_directory(folder) {
+    Error(_) -> []
+    Ok(entries) -> list.flat_map(list.sort(entries), fn(entry) {
+      let relative = match prefix {
+        "" -> entry
+        _ -> prefix + "/" + entry
+      }
+      match file.is_directory(root + "/" + relative) {
+        Ok(True) -> _templates(root, relative)
+        _ -> match string.ends_with(entry, ".tuck.html") || string.ends_with(
+          entry,
+          ".tuck"
+        ) {
+          True -> [relative]
+          False -> []
+        }
+      }
+    })
+  }
+}
+
+// A Tuck error names the template it is in, which may be a layout or a
+// partial rather than the page that was asked for.
+_template_error(
+  kind: diagnostics.Kind,
+  root: String,
+  requested: String,
+  problem: TuckError,
+  variables: List(String)
+) -> http.Response {
+  let path = root + "/" + problem.template
+  let source = match file.read(path) {
+    Ok(text) -> text
+    Error(_) -> ""
+  }
+  diagnostics.reject(diagnostics.TemplateProblem(
+    kind,
+    problem.message,
+    diagnostics.Location(path, problem.at.line, problem.at.column, source),
+    requested,
+    variables
+  ))
+}
+
+/// Render the rows under one template name. Preserve an empty list for the view.
+collection(
+  path: String,
+  name: String,
+  rows: Result(List(a), e),
+  fields: fn(a) -> List(#(String, Json))
+) -> http.Response {
+  _collection(path, name, rows, fields)
+}
+
+_collection(
+  path: String,
+  name: String,
+  rows: Result(List(a), e),
+  fields: fn(a) -> List(#(String, Json))
+) -> http.Response {
+  match rows {
+    Ok(values) -> render(path, 200, [
+      #(name, JArray(list.map(values, fn(value) { JObject(fields(value)) })))
+    ])
+    Error(_) -> _unavailable()
+  }
+}
+
+/// Render a found record or call the application's missing-page handler.
+record(
+  path: String,
+  row: Result(Option(a), e),
+  fields: fn(a) -> List(#(String, Json)),
+  missing: fn() -> http.Response
+) -> http.Response {
+  _record(path, row, fields, missing)
+}
+
+_record(
+  path: String,
+  row: Result(Option(a), e),
+  fields: fn(a) -> List(#(String, Json)),
+  missing: fn() -> http.Response
+) -> http.Response {
+  match row {
+    Ok(Some(value)) -> render(path, 200, fields(value))
+    Ok(None) -> missing()
+    Error(_) -> _unavailable()
+  }
+}
+
+_unavailable() -> http.Response {
+  error_page(500)
+}
+
+/// Render the static page, falling back to Hotspur's matching default.
+error_page(status: Int) -> http.Response {
+  match file.read(errors.path(status)) {
+    Ok(page) -> http.html(status, page)
+    Error(_) -> http.html(status, errors.page(status))
+  }
+}
+
+/// The app's 404 page.
+notfound() -> http.Response {
+  error_page(404)
+}
+
+/// Resolve the conventional views directory for an application resource.
+controller(package: String, resource: String) -> Pages {
+  Pages("src/" + package + "/views/" + resource)
+}
+
+/// Use HTML highlighting by default and retain compatibility with older views.
+template_path(directory: String, page: String) -> String {
+  let base = directory + "/" + page
+  let current = base + ".tuck.html"
+  match #(file.exists(current), file.exists(base + ".tuck")) {
+    #(Ok(False), Ok(True)) -> base + ".tuck"
+    _ -> current
+  }
+}
+
+/// Scope template names to a directory and use the app's static 404 page.
+class Pages(directory: String) {
+  /// Render the resource collection with index.tuck.html.
+  index(
+    name: String,
+    rows: Result(List(a), e),
+    fields: fn(a) -> List(#(String, Json))
+  ) -> http.Response {
+    collection("index", name, rows, fields)
+  }
+
+  /// Find a resource by its route key and render show.tuck.html, or return a 404.
+  show(
+    key: Option(k),
+    find: fn(k) -> Result(Option(a), e),
+    fields: fn(a) -> List(#(String, Json))
+  ) -> http.Response {
+    match key {
+      Some(key) -> record("show", find(key), fields)
+      None -> notfound()
+    }
+  }
+
+  render(page: String, fields: List(#(String, Json))) -> http.Response {
+    _render(template_path(directory, page), 200, fields)
+  }
+
+  notfound() -> http.Response {
+    error_page(404)
+  }
+
+  collection(
+    page: String,
+    name: String,
+    rows: Result(List(a), e),
+    fields: fn(a) -> List(#(String, Json))
+  ) -> http.Response {
+    _collection(template_path(directory, page), name, rows, fields)
+  }
+
+  record(
+    page: String,
+    row: Result(Option(a), e),
+    fields: fn(a) -> List(#(String, Json))
+  ) -> http.Response {
+    _record(template_path(directory, page), row, fields, fn() { notfound() })
+  }
+}
+
+_shared() -> List(#(String, Json)) {
+  match context.get("view_data") {
+    Some(found) -> found
+    None -> []
+  }
+}
+
+// Outside development a views folder is read once per node. Concurrent first
+// requests may each build it; the last one stored wins and all are equal.
+_cached(root: String, build: fn() -> _Library) -> _Library {
+  let name = "views:" + root
+  match context.global(name) {
+    Some(found) -> found
+    None -> {
+      let library = build()
+      context.set_global(name, library)
+      library
+    }
+  }
+}

@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module context_test
+
+import hotspur/context
+import pooka/cleanup
+import pooka/otp
+import pooka/otp/dictionary
+import pooka/otp/persistent
+
+test "request values can be put back as they were" {
+  let previous: Option(String) = context.put("context_test:a", "one")
+  assert previous == None
+  let earlier = context.put("context_test:a", "two")
+  assert earlier == Some("one")
+  context.restore("context_test:a", earlier)
+  assert context.get("context_test:a") == Some("one")
+  assert context.erase("context_test:a") == Some("one")
+  let gone: Option(String) = context.get("context_test:a")
+  assert gone == None
+  let nothing: Option(String) = context.erase("context_test:a")
+  assert nothing == None
+}
+
+test "scoped values last only for their work" {
+  let inside = context.scoped("context_test:b", 5, fn() {
+    context.get("context_test:b")
+  })
+  assert inside == Some(5)
+  let after: Option(Int) = context.get("context_test:b")
+  assert after == None
+}
+
+test "node values are shared, and once makes them only once" {
+  context.set_global("context_test:global", "shared")
+  let seen: otp.Subject(Option(String)) = otp.new_subject()
+  otp.spawn(fn() { otp.send(seen, context.global("context_test:global")) })
+  assert otp.receive(seen, 1000) == Some(Some("shared"))
+  let first = context.once("context_test:once", fn() { 1 })
+  let second = context.once("context_test:once", fn() { 2 })
+  assert first == 1
+  assert second == 1
+}
+
+test "request values belong to the process that set them" {
+  let _ = context.put("context_test:own", 1)
+  let seen: otp.Subject(Option(Int)) = otp.new_subject()
+  otp.spawn(fn() { otp.send(seen, context.get("context_test:own")) })
+  assert otp.receive(seen, 1000) == Some(None)
+  assert context.erase("context_test:own") == Some(1)
+}
+
+test "scoped values are put back when the work crashes" {
+  let _ = context.put("context_test:crash", "before")
+  let after: otp.Subject(Option(String)) = otp.new_subject()
+  let worker = otp.spawn(fn() {
+    let _ = context.put("context_test:crash", "outer")
+    cleanup.on_crash(
+      fn() {
+        context.scoped("context_test:crash", "inner", fn() {
+          panic as "failed"
+        })
+      },
+      fn() { otp.send(after, context.get("context_test:crash")) },
+    )
+  })
+  let watch = otp.monitor(worker)
+  assert otp.receive(after, 1000) == Some(Some("outer"))
+  let assert Some(_) = otp.wait_down(watch, 1000)
+  assert context.erase("context_test:crash") == Some("before")
+}
+
+test "names never meet other libraries' labels" {
+  let _ = context.put("context_test:apart", 1)
+  let other: dictionary.Entry(Int) = dictionary.entry("context_test:apart")
+  assert other.get() == None
+  context.set_global("context_test:apart", 2)
+  let slot: persistent.Slot(Int) = persistent.named("context_test:apart")
+  assert slot.get() == None
+  assert context.erase("context_test:apart") == Some(1)
+}

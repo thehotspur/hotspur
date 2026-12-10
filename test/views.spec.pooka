@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module views_test
+
+import hotspur as app
+import hotspur/errors
+import hotspur/view
+import pooka/file
+import pooka/http
+import pooka/json.{JString}
+import pooka/list
+import pooka/string
+
+_site() -> view.Pages {
+  view.Pages("test/fixtures/site/views/pages")
+}
+
+_get(
+  routes: List(app.Route),
+  environment: app.Environment,
+  path: String
+) -> http.Response {
+  let shared = app.ViewData(fn(request: http.Request) {
+    [#("app_name", JString("Fixture")), #("path", JString(request.path))]
+  })
+  let handle = app.handler(
+    app.Application(routes, [shared], [], environment, False)
+  )
+  handle(http.default_request().with_path(path))
+}
+
+_text(response: http.Response) -> String {
+  let assert Ok(text) = response.text()
+  text
+}
+
+test "a page extends the layout, which includes a partial with shared data" {
+  let routes = [
+    app.get("/home", fn(_) {
+      _site().render("home", [#("heading", JString("<Welcome>"))])
+    })
+  ]
+  let page = _get(routes, app.Environment.Test, "/home")
+  assert page.status == 200
+  assert _text(page) ==
+  "<title>Home · Fixture</title>\n<nav>Fixture at /home</nav>\n\n<main><h1>&lt;Welcome&gt;</h1></main>\n"
+}
+
+test "a page's own fields win over shared ones" {
+  let routes = [
+    app.get("/home", fn(_) {
+      _site().render("home", [
+        #("heading", JString("Hi")),
+        #("app_name", JString("Own"))
+      ])
+    })
+  ]
+  assert string.contains(
+    _text(_get(routes, app.Environment.Test, "/home")),
+    "<nav>Own at /home</nav>"
+  )
+}
+
+test "a syntax error in a partial points at the partial" {
+  let routes = [
+    app.get("/broken", fn(_) { _site().render("uses_broken", []) }),
+    app.get("/home", fn(_) {
+      _site().render("home", [#("heading", JString("Hi"))])
+    })
+  ]
+  let broken = _get(routes, app.Environment.Development, "/broken")
+  let home = _get(routes, app.Environment.Development, "/home")
+  assert broken.status == 500
+  assert string.contains(_text(broken), "Template syntax error")
+  assert string.contains(
+    _text(broken),
+    "<p class=\"lede\">expected a value, found <code>%}</code></p>"
+  )
+  assert string.contains(
+    _text(broken),
+    "test/fixtures/site/views/partials/broken.tuck.html:2:"
+  )
+  assert string.contains(_text(broken), "<b>2</b>{% if <mark>%}</mark>")
+  assert string.contains(_text(broken), "Related source")
+  assert string.contains(_text(broken), "uses_broken.tuck.html")
+  assert string.contains(_text(broken), "Copy path")
+  assert home.status == 200
+}
+
+test "views are read fresh in development and once elsewhere" {
+  let folder = "test/fixtures/cache/views/pages"
+  let page = folder + "/note.tuck.html"
+  let assert Ok(Nil) = file.create_directories(folder)
+  let assert Ok(Nil) = file.write(page, "first")
+  let routes = [app.get("/note", fn(_) {
+    view.Pages(folder).render("note", [])
+  })]
+  let development_before = _get(routes, app.Environment.Development, "/note")
+  let production_before = _get(routes, app.Environment.Production, "/note")
+  let assert Ok(Nil) = file.write(page, "second")
+  let development_after = _get(routes, app.Environment.Development, "/note")
+  let production_after = _get(routes, app.Environment.Production, "/note")
+  let assert Ok(Nil) = file.delete(page)
+  let assert Ok(Nil) = file.remove_directory(folder)
+  let assert Ok(Nil) = file.remove_directory("test/fixtures/cache/views")
+  let assert Ok(Nil) = file.remove_directory("test/fixtures/cache")
+  assert _text(development_before) == "first"
+  assert _text(production_before) == "first"
+  assert _text(development_after) == "second"
+  assert _text(production_after) == "first"
+}
+
+test "default error pages are marked, and customised ones are recognised" {
+  let page = errors.page(404)
+  assert errors.is_default(page)
+  assert string.contains(page, "Page not found")
+  assert string.contains(errors.page(501), "Not implemented")
+  assert errors.is_default(
+    "<header class=\"top\"><div><small>Error 404</small><h1>Page not found</h1></div></header><p><a class=\"button\" href=\"/\">Back home</a></p>"
+  )
+  assert !errors.is_default(
+    "<h1>Our own 404</h1><p>Try the <a href=\"/search\">search</a>.</p>"
+  )
+  assert list.contains(errors.supported(), 501)
+}

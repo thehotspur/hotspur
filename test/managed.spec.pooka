@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module managed_test
+
+import hotspur/managed
+import pooka/env
+import pooka/http
+import pooka/otp
+
+test "an app outside serve is not managed and does not wait" {
+  let assert Ok(Nil) = env.unset("HOTSPUR_SERVE_PORT")
+  assert !managed.managed()
+  // Returns at once outside serve.
+  managed.watch()
+  managed.publish_routes("plain", "coloured")
+  managed.announce(4000)
+}
+
+test "colour follows HOTSPUR_COLOUR" {
+  let assert Ok(Nil) = env.set("HOTSPUR_COLOUR", "1")
+  assert managed.colour()
+  let assert Ok(Nil) = env.set("HOTSPUR_COLOUR", "0")
+  assert !managed.colour()
+  let assert Ok(Nil) = env.unset("HOTSPUR_COLOUR")
+}
+
+test "observe reports the response and its time" {
+  let seen: otp.Subject(#(Option(Int), Bool)) = otp.new_subject()
+  let response = managed.observe(
+    fn() { http.text(201, "made") },
+    fn(found, elapsed) {
+      let status = match found {
+        Some(reply) -> Some(reply.status)
+        None -> None
+      }
+      otp.send(seen, #(status, elapsed >= 0))
+    }
+  )
+  assert response.status == 201
+  assert otp.receive(seen, 1000) == Some(#(Some(201), True))
+}
+
+test "a crash is reported without a response, then carries on" {
+  let seen: otp.Subject(Bool) = otp.new_subject()
+  let worker = otp.spawn(fn() {
+    let _ = managed.observe(
+      fn() -> http.Response { panic as "boom" },
+      fn(found, _) {
+        otp.send(seen, found == None)
+      }
+    )
+    Nil
+  })
+  assert otp.receive(seen, 1000) == Some(True)
+  otp.sleep(20)
+  assert !otp.is_alive(worker)
+}
+
+test "log_request answers with the handler's response" {
+  let response = managed.log_request(http.default_request(), fn(_) {
+    http.text(200, "ok")
+  })
+  assert response.text() == Ok("ok")
+}

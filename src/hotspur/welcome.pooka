@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Build the framework-owned development welcome page once per listener.
+
+module welcome
+
+import hotspur/development
+import pooka/encoding
+import pooka/file
+import pooka/http
+import pooka/otp/system
+import pooka/path
+import pooka/process
+import pooka/string
+
+// The welcome page and its mascot, read from the package's priv directory.
+_assets() -> #(String, String) {
+  match system.private_directory("hotspur") {
+    None -> #("", "")
+    Some(priv) -> {
+      let page = match file.read(path.join([priv, "welcome", "index.html"])) {
+        Ok(found) -> found
+        Error(_) -> ""
+      }
+      let mascot = match file.read_bytes(
+        path.join([priv, "welcome", "mascot.webp"]),
+      ) {
+        Ok(bytes) -> encoding.to_base64(bytes)
+        Error(_) -> ""
+      }
+      #(page, mascot)
+    }
+  }
+}
+
+_versions() -> #(String, String) {
+  let hotspur = match system.application_version("hotspur") {
+    Some(found) -> found
+    None -> "Unknown"
+  }
+  #(hotspur, system.release().otp)
+}
+
+/// The development welcome page, shown at `/` until the app registers a
+/// route there.
+response() -> http.Response {
+  let #(page, mascot) = _assets()
+  match page {
+    "" -> http.html(
+      200,
+      "<!doctype html><title>Hotspur</title><h1>Welcome to Hotspur</h1>"
+    )
+    _ -> {
+      let #(hotspur, otp) = _versions()
+      let image = match mascot {
+        "" -> ""
+        _ -> "<img src=\"data:image/webp;base64," + mascot + "\" alt=\"The Hotspur mascot waving hello\">"
+      }
+      page
+      |> string.replace("{{pooka}}", development.escape_html(_pooka_version()))
+      |> string.replace("{{hotspur}}", development.escape_html(hotspur))
+      |> string.replace("{{otp}}", development.escape_html(otp))
+      |> string.replace("{{mascot}}", image)
+      |> fn(html) { http.html(200, html) }
+    }
+  }
+}
+
+_pooka_version() -> String {
+  match process.run("pooka", ["--version"]) {
+    Ok(output) if output.status == 0 -> match string.split(
+      string.trim(output.stdout),
+      " "
+    ) {
+      ["pooka", version] -> version
+      _ -> "Unknown"
+    }
+    _ -> "Unavailable"
+  }
+}

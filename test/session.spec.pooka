@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module session_test
+
+import hotspur as app
+import hotspur/channel
+import hotspur/form
+import cookiejar
+import hotspur/session
+import pooka/http
+import pooka/list
+import pooka/otp
+import pooka/string
+import sqliter
+import sqliter/row
+import sqliter/value
+
+secret() -> String {
+  "test-only-session-secret-at-least-32-bytes"
+}
+
+test "session middleware signs cookies, restores values and expires them on clear" {
+  let assert Ok(layer) = session.middleware(session.local(), secret())
+  let routes = [
+    app.get("/set", fn(_) {
+      let assert Ok(Nil) = session.put("reader", "ada")
+      http.text(200, "Saved")
+    }),
+    app.get("/get", fn(_) {
+      match session.get("reader") {
+        Some(reader) -> http.text(200, reader)
+        None -> http.text(200, "Guest")
+      }
+    }),
+    app.get("/clear", fn(_) {
+      session.clear()
+      http.text(200, "Cleared")
+    })
+  ]
+  let handler = app.handler(
+    app.Application(routes, [layer], [], app.Environment.Test, False)
+  )
+  let base = http.default_request()
+  let saved = handler(base.with_path("/set"))
+  let assert Some(header) = saved.header("set-cookie")
+  let assert [cookie, ..] = string.split(header, ";")
+  assert string.contains(header, "HttpOnly")
+  assert string.contains(header, "SameSite=Lax")
+  assert !string.contains(header, "; Secure")
+  assert session.get("reader") == None
+
+  let with_cookie = base.with_header("cookie", cookie)
+  assert handler(with_cookie.with_path("/get")).text() == Ok("ada")
+  let tampered = base.with_header("cookie", cookie + "x")
+  assert handler(tampered.with_path("/get")).text() == Ok("Guest")
+  let cleared = handler(with_cookie.with_path("/clear"))
+  let assert Some(expired) = cleared.header("set-cookie")
+  assert string.contains(expired, "Max-Age=0")
+}
+
+test "secure session defaults use a host cookie and reject weak secrets" {
+  let assert Error(_) = session.middleware(session.defaults(), "short")
+  let assert Ok(layer) = session.middleware(session.defaults(), secret())
+  let response = layer.call(http.default_request(), fn(_) {
+    let assert Ok(Nil) = session.put("reader", "ada")
+    http.text(200, "")
+  })
+  let assert Some(cookie) = response.header("set-cookie")
+  assert string.starts_with(cookie, "__Host-hotspur_session=")
+  assert string.contains(cookie, "; Secure")
+}
+
+// --- authentication-ready sessions -------------------------------------------
+
+_old_key() -> String {
+  "an-older-session-secret-of-at-least-32-bytes"
+}
+
+_routes() -> List(app.Route) {
+  [
+    app.get("/login", fn(request) {
+      let user = match list.key_find(request.query_params(), "user") {
+        Some(found) -> found
+        None -> "ada"
+      }
+      let assert Ok(Nil) = session.put("user_id", user)
+      let assert Ok(Nil) = session.rotate()
+      http.text(200, "Signed in")
+    }),
+    app.get("/whoami", fn(_) {
+      match session.get("user_id") {
+        Some(user) -> http.text(200, user)
+        None -> http.text(200, "Guest")
+      }
+    }),
+    app.get("/promote", fn(_) {
+      let assert Ok(Nil) = session.put("role", "editor")
+      let assert Ok(Nil) = session.rotate()
+      http.text(200, "Promoted")
+    }),
+    app.get("/logout", fn(_) {
+      session.clear()
+      http.text(200, "Signed out")
+    })
+  ]
+}
+
+_client(sessions: session.Sessions) -> fn(String, String) -> #(String, String) {
+  let handler = app.handler(
+    app.Application(
+      _routes(),
+      [sessions.middleware()],
+      [],
+      app.Environment.Test,
+      False
+    )
+  )
+  fn(path: String, cookie: String) {
+    let request = match string.split_once(path, "?") {
+      Some(#(route, query)) -> {
+        let assert Ok(pairs) = http.parse_query(query)
+        http.default_request().with_path(route).with_query(pairs)
+      }
+      None -> http.default_request().with_path(path)
+    }
+    let request = match cookie {
+      "" -> request
+      _ -> request.with_header("cookie", cookie)
+    }
+    let response = handler(request)
+    let assert Ok(text) = response.text()
+    let next = match response.header("set-cookie") {
+      Some(header) -> {
+        let assert [pair, ..] = string.split(header, ";")
+        pair
+      }
+      None -> cookie
+    }
+    #(text, next)
+  }
+}
+
+_server(store: cookiejar.Store) -> session.Sessions {
+  let assert Ok(sessions) = session.server(session.local(), [secret()], store)
+  sessions
+}
+
+_server_flow(store: cookiejar.Store) -> Nil {
+  let sessions = _server(store)
+  let send = _client(sessions)
+  let #(_, first) = send("/login", "")
+  // The cookie holds a signed ID only, never the values.
+  assert !string.contains(first, "ada")
+  assert send("/whoami", first).0 == "ada"
+  // Reading the session outside middleware, as channels and live views do.
+  let request = http.default_request().with_header("cookie", first)
+  assert sessions.get(request, "user_id") == Some("ada")
+  // A privilege change rotates the ID: the old cookie stops working.
+  let #(_, promoted) = send("/promote", first)
+  assert promoted != first
+  assert send("/whoami", first).0 == "Guest"
+  assert send("/whoami", promoted).0 == "ada"
+  // Sign-out deletes the session on the server: a copy of the cookie made
+  // before is refused at once.
+  let #(_, after) = send("/logout", promoted)
+  assert string.contains(after, "hotspur_session=")
+  assert send("/whoami", promoted).0 == "Guest"
+  // Revoking a user ends all of their sessions.
+  let #(_, phone) = send("/login", "")
+  let #(_, laptop) = send("/login", "")
+  let #(_, other) = send("/login?user=grace", "")
+  // Something following a session hears when it ends.
+  let phone_request = http.default_request().with_header("cookie", phone)
+  let assert Some(topic) = sessions.topic(phone_request)
+  assert !string.contains(topic, string.drop_start(phone, 16))
+  let heard: otp.Subject(String) = otp.new_subject()
+  let ready: otp.Subject(Nil) = otp.new_subject()
+  let _ = otp.spawn(fn() {
+    channel.subscribe(topic)
+    otp.send(ready, Nil)
+    match channel.next(2000) {
+      Some(message) -> otp.send(heard, message.event)
+      None -> otp.send(heard, "silence")
+    }
+  })
+  let assert Some(Nil) = otp.receive(ready, 2000)
+  assert sessions.revoke("ada") == 2
+  assert otp.receive(heard, 2000) == Some("ended")
+  assert send("/whoami", phone).0 == "Guest"
+  assert send("/whoami", laptop).0 == "Guest"
+  assert send("/whoami", other).0 == "grace"
+}
+
+test "server sessions rotate, end on sign-out and can be revoked, in memory" {
+  _server_flow(session.memory_store())
+}
+
+test "server sessions rotate, end on sign-out and can be revoked, in SQLite" {
+  let assert Ok(db) = sqliter.open(sqliter.Memory(), sqliter.defaults())
+  let assert Ok(store) = session.sqlite_store(db)
+  _server_flow(store)
+}
+
+test "tampered, foreign and unknown cookies are refused" {
+  let sessions = _server(session.memory_store())
+  let send = _client(sessions)
+  let #(_, cookie) = send("/login", "")
+  let assert [name, token] = string.split(cookie, "=")
+  let flipped = string.slice(token, 0, 10) + match string.slice(token, 10, 1) {
+    "A" -> "B"
+    _ -> "A"
+  } + string.drop_start(token, 11)
+  assert send("/whoami", name + "=" + flipped).0 == "Guest"
+  assert send("/whoami", name + "=" + token + "x").0 == "Guest"
+  assert send("/whoami", name + "=").0 == "Guest"
+  // A cookie signed with someone else's key.
+  let assert Ok(stranger) = session.server(
+    session.local(),
+    [_old_key()],
+    session.memory_store()
+  )
+  let #(_, theirs) = _client(stranger)("/login", "")
+  assert send("/whoami", theirs).0 == "Guest"
+}
+
+test "keys rotate: old cookies still open and are signed again with the new key" {
+  let store = session.memory_store()
+  let assert Ok(before) = session.server(session.local(), [_old_key()], store)
+  let #(_, old_cookie) = _client(before)("/login", "")
+  let assert Ok(after) = session.server(
+    session.local(),
+    [secret(), _old_key()],
+    store
+  )
+  let #(text, renewed) = _client(after)("/whoami", old_cookie)
+  assert text == "ada"
+  assert renewed != old_cookie
+  // Once the old key is dropped, only the renewed cookie works.
+  let assert Ok(only_new) = session.server(session.local(), [secret()], store)
+  assert _client(only_new)("/whoami", old_cookie).0 == "Guest"
+  assert _client(only_new)("/whoami", renewed).0 == "ada"
+  // Signed-cookie sessions rotate keys the same way.
+  let assert Ok(signed_old) = session.signed(session.local(), [_old_key()])
+  let #(_, signed_cookie) = _client(signed_old)("/login", "")
+  let assert Ok(signed_new) = session.signed(
+    session.local(),
+    [secret(), _old_key()]
+  )
+  let #(seen, resigned) = _client(signed_new)("/whoami", signed_cookie)
+  assert seen == "ada"
+  assert resigned != signed_cookie
+}
+
+test "sessions expire when idle, and server sessions after their lifetime" {
+  let short = cookiejar.Settings("hotspur_session", 1, False)
+  let assert Ok(signed) = session.signed(short, [secret()])
+  let #(_, cookie) = _client(signed)("/login", "")
+  otp.sleep(2100)
+  assert _client(signed)("/whoami", cookie).0 == "Guest"
+  let assert Ok(idle) = session.server(
+    short,
+    [secret()],
+    session.memory_store()
+  )
+  let #(_, idle_cookie) = _client(idle)("/login", "")
+  otp.sleep(2100)
+  assert _client(idle)("/whoami", idle_cookie).0 == "Guest"
+  let assert Ok(busy) = session.server(
+    session.local(),
+    [secret()],
+    session.memory_store()
+  )
+  let busy = busy.with_lifetime(1)
+  let send = _client(busy)
+  let #(_, busy_cookie) = send("/login", "")
+  assert send("/whoami", busy_cookie).0 == "ada"
+  otp.sleep(2100)
+  assert send("/whoami", busy_cookie).0 == "Guest"
+}
+
+test "deployment cookies are host-only, secure, HttpOnly and SameSite" {
+  let assert Ok(sessions) = session.server(
+    session.defaults(),
+    [secret()],
+    session.memory_store()
+  )
+  let response = sessions.middleware().call(http.default_request(), fn(_) {
+    let assert Ok(Nil) = session.put("user_id", "ada")
+    http.text(200, "")
+  })
+  let assert Some(cookie) = response.header("set-cookie")
+  assert string.starts_with(cookie, "__Host-hotspur_session=")
+  list.each(["; Path=/", "; Secure", "; HttpOnly", "; SameSite=Lax"], fn(part) {
+    assert string.contains(cookie, part)
+  })
+  assert !string.contains(cookie, "Domain=")
+  let assert Error(_) = session.server(
+    session.defaults(),
+    [secret(), "short"],
+    session.memory_store()
+  )
+}
+
+test "CSRF over HTTPS uses a host-only secure cookie and checks the origin" {
+  let request = http.default_request().with_header("host", "shop.example")
+  let request = http.Request(
+    request.method,
+    "https",
+    "shop.example",
+    None,
+    "/books",
+    None,
+    request.headers,
+    request.body
+  )
+  let token = form.token(request)
+  let protected = form.protect(request, http.text(200, ""), token)
+  let assert Some(cookie) = protected.header("set-cookie")
+  assert string.starts_with(cookie, "__Host-csrf=" + token)
+  assert string.contains(cookie, "; Secure")
+  assert string.contains(cookie, "; SameSite=Strict")
+  let posted = request.with_header("cookie", "__Host-csrf=" + token)
+  let fields = form.Fields([#("_csrf", token)])
+  assert form.allowed(
+    posted.with_header("origin", "https://shop.example"),
+    fields
+  )
+  assert !form.allowed(
+    posted.with_header("origin", "http://shop.example"),
+    fields
+  )
+  assert !form.allowed(
+    posted.with_header("origin", "https://evil.example"),
+    fields
+  )
+  assert !form.allowed(
+    posted,
+    form.Fields([#("_csrf", string.repeat("0", 64))])
+  )
+  // The plain-HTTP cookie name is not accepted over HTTPS.
+  assert !form.allowed(
+    request.with_header("cookie", "csrf=" + token),
+    fields
+  )
+}
+
+test "keep_alive passes live sessions and visitors, and fails ended ones" {
+  let assert Ok(db) = sqliter.open(sqliter.Memory(), sqliter.defaults())
+  let assert Ok(store) = session.sqlite_store(db)
+  let sessions = _server(store)
+  let send = _client(sessions)
+  assert sessions.keep_alive(http.default_request())
+  let #(_, cookie) = send("/login", "")
+  let request = http.default_request().with_header("cookie", cookie)
+  assert sessions.keep_alive(request)
+  let expiry = fn() {
+    let assert Ok([found]) = sqliter.query(
+      db,
+      "SELECT expires_at FROM cookiejar_sessions",
+      value.none()
+    )
+    let assert Ok(at) = row.integer(found, 0)
+    at
+  }
+  let fresh = expiry()
+  // Nearly idle: socket activity counts as use and pushes expiry back.
+  let assert Ok(_) = sqliter.execute(
+    db,
+    "UPDATE cookiejar_sessions SET expires_at = expires_at - 3500",
+    value.none()
+  )
+  assert sessions.keep_alive(request)
+  assert expiry() >= fresh - 5
+  // Expired: no longer alive.
+  let assert Ok(_) = sqliter.execute(
+    db,
+    "UPDATE cookiejar_sessions SET expires_at = 1",
+    value.none()
+  )
+  assert !sessions.keep_alive(request)
+  // Ended by signing out: no longer alive.
+  let #(_, again) = send("/login", "")
+  let again_request = http.default_request().with_header("cookie", again)
+  assert sessions.keep_alive(again_request)
+  let _ = send("/logout", again)
+  assert !sessions.keep_alive(again_request)
+  // A forged cookie is not a session.
+  assert !sessions.keep_alive(
+    http.default_request().with_header("cookie", "hotspur_session=forged")
+  )
+}

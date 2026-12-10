@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Start Hotspur applications and manage their runtime resources.
+
+module app
+
+import hotspur as server
+import hotspur/inspection
+import hotspur/config
+import hotspur/development
+import hotspur/security
+import hotspur/terminal
+import pooka/io
+import pooka/string
+import pooka/list
+import pooka/env
+import pooka/otp
+import pooka/process
+import sqliter
+import whiplash
+
+/// The configuration decides which resources the application needs at startup.
+class Configuration {}
+
+/// An application that needs nothing opened before it starts.
+class Ready(application: server.Application) is Configuration
+
+/// An application built from the environment's SQLite database, which
+/// Hotspur opens first and keeps open while the app runs.
+class SQLite(build: fn(sqliter.Session) -> server.Application) is Configuration
+
+/// Run an application in the selected environment and manage its resources.
+///
+/// The staged production launcher also runs database tasks without starting
+/// the server: `start migrate` applies pending migrations and `start status`
+/// lists them, using the environment's settings and `HOTSPUR_DATABASE`.
+run(configure: fn(server.Environment) -> Configuration) -> Nil {
+  match env.args() {
+    ["migrate"] -> _finish(_migrate())
+    ["status"] -> _finish(_status())
+    _ -> _serve(configure)
+  }
+}
+
+_migrate() -> Result(Nil, String) {
+  let settings = development.current()?
+  match development.migrate(settings)? {
+    [] -> io.println("No pending migrations in " + settings.database)
+    applied -> io.println(
+      "Applied " + string.join(applied, ", ") + " to " + settings.database
+    )
+  }
+  Ok(Nil)
+}
+
+_status() -> Result(Nil, String) {
+  let settings = development.current()?
+  let statuses = development.status(settings)?
+  list.each(statuses, fn(entry) {
+    let #(name, applied) = entry
+    io.println(match applied {
+      True -> "applied  " + name
+      False -> "pending  " + name
+    })
+  })
+  Ok(Nil)
+}
+
+_serve(configure: fn(server.Environment) -> Configuration) -> Nil {
+  let environment = environment()
+  let result = match configure(environment) {
+    Ready(application) -> _boot(environment, application)
+    SQLite(build) -> _sqlite(environment, build)
+  }
+  _finish(result)
+}
+
+_sqlite(
+  environment: server.Environment,
+  build: fn(sqliter.Session) -> server.Application
+) -> Result(Nil, String) {
+  let settings = runtime_settings(environment)?
+  let defaults = sqliter.defaults()
+  let options = sqliter.Options(
+    sqliter.Mode.ReadWrite,
+    defaults.busy_timeout_ms,
+    defaults.foreign_keys
+  )
+  let outcome = sqliter.with_connection(
+    sqliter.File(settings.database),
+    options,
+    fn(db) {
+      _boot(environment, build(db))
+    }
+  )
+  match outcome {
+    Ok(Nil) -> Ok(Nil)
+    Error(problem) -> match problem.callback {
+      Some(message) -> Error(message)
+      None -> Error(
+        "Could not open " + settings.database + ". Run hotspur db migrate first."
+      )
+    }
+  }
+}
+
+_boot(environment: server.Environment, application: server.Application) -> Result(
+  Nil,
+  String
+) {
+  match inspection.inspect_routes(application.routes)? {
+    True -> Ok(Nil)
+    False -> {
+      let configured = config.load(environment_name(environment))?
+      // Every app signs sessions and forms; production must not guess a key.
+      let _ = config.keys_for(configured.environment)?
+      security.trust_proxy(configured.server.trust_proxy)
+      let port = development.port(configured.server.port)?
+      let limits = configured.limits
+      let options = whiplash.Options(
+        port,
+        8,
+        limits.max_connections,
+        limits.max_body,
+        limits.request_timeout
+      ).with_address(configured.server.host)
+      let _ = server.start_with(
+        options,
+        application,
+        limits,
+        configured.uploads
+      )?
+      match environment {
+        server.Environment.Development -> inspection.publish_routes(
+          application.routes
+        )
+        _ -> Nil
+      }
+      otp.sleep_forever()
+      Ok(Nil)
+    }
+  }
+}
+
+_finish(result: Result(Nil, String)) -> Nil {
+  match result {
+    Ok(Nil) -> Nil
+    Error(message) -> {
+      io.eprintln(terminal.failure("Error") + "  " + message)
+      process.exit(1)
+    }
+  }
+}
+
+/// The environment this process runs in: `HOTSPUR_ENV=production`, or
+/// development.
+environment() -> server.Environment {
+  match env.get("HOTSPUR_ENV") {
+    Ok(Some("production")) -> server.Environment.Production
+    _ -> server.Environment.Development
+  }
+}
+
+/// The database and port settings of an environment.
+runtime_settings(environment: server.Environment) -> Result(
+  development.Settings,
+  String
+) {
+  development.for_environment(environment_name(environment))
+}
+
+/// The name configuration files use for an environment.
+environment_name(environment: server.Environment) -> String {
+  match environment {
+    server.Environment.Production -> "production"
+    server.Environment.Test -> "test"
+    _ -> "development"
+  }
+}

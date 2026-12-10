@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module cli_serve_test
+
+import hotspur/cli/serve
+import hotspur/managed
+import pooka/file
+
+test "build progress is hidden and everything else kept" {
+  assert serve.progress("  Compiling hotspur")
+  assert serve.progress("   Compiled 81 modules in 2.89s")
+  assert serve.progress("   Compiled in 0.46s")
+  assert serve.progress("  Downloading pooka_stdlib")
+  assert serve.progress("    Running app.main")
+  assert serve.progress("\u{001b}[35m  Compiling\u{001b}[0m app")
+  assert !serve.progress("Compiling without indent")
+  assert serve.progress("  Running tests...")
+  assert !serve.progress("  Running Total")
+  assert !serve.progress("error: type mismatch")
+  assert serve.without_progress(
+    "  Compiling app\nerror: oops\n  Compiled in 1s"
+  ) == "error: oops"
+}
+
+test "the journal and the route file live under build" {
+  assert serve.journal_path() == "build/hotspur-watcher.json"
+  assert managed.route_file() == "build/.hotspur-routes"
+}
+
+test "live routes are missing without a running app" {
+  let _ = file.delete(managed.route_file())
+  assert serve.live_routes(False) == None
+}

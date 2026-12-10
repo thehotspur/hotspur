@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module scaffolded_test
+
+import hotspur/form
+import hiccup.{FieldError}
+import hotspur/resources
+import hotspur/schema
+import pooka/json.{JBool, JFloat, JInt, JNull, JObject, JString}
+import pooka/list
+import sqliter
+import sqliter/value
+
+_books() -> resources.Resource {
+  resources.Resource("books", "/books", "Book", "", [
+    resources.field("title", "string"),
+    resources.field("summary", "text").optional(),
+    resources.field("pages", "int"),
+    resources.field("price", "float").optional(),
+    resources.field("in_print", "bool"),
+    resources.field("published_on", "date")
+  ])
+}
+
+_table() -> String {
+  "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL, summary TEXT, pages INTEGER NOT NULL, price REAL, in_print INTEGER NOT NULL DEFAULT 0, published_on TEXT NOT NULL)"
+}
+
+test "a form decodes every field type, empty optionals and an unticked box" {
+  let input = form.Fields([
+    #("title", "  Dune "),
+    #("summary", ""),
+    #("pages", "412"),
+    #("price", "9"),
+    #("published_on", "1965-08-01")
+  ])
+  assert _books().from_form(input) == Ok([
+    #("title", JString("Dune")),
+    #("summary", JNull()),
+    #("pages", JInt(412)),
+    #("price", JFloat(9.0)),
+    #("in_print", JBool(False)),
+    #("published_on", JString("1965-08-01"))
+  ])
+}
+
+test "a form lists the problem with each field" {
+  let input = form.Fields([
+    #("pages", "many"),
+    #("price", "cheap"),
+    #("published_on", "1965-02-30")
+  ])
+  assert _books().from_form(input) == Error([
+    #("title", "can't be blank"),
+    #("pages", "must be a whole number"),
+    #("price", "must be a number"),
+    #("published_on", "must be a date such as 2026-01-31")
+  ])
+}
+
+test "records round trip through SQLite with their types" {
+  let books = _books()
+  let result = sqliter.with_connection(
+    sqliter.Memory(),
+    sqliter.defaults(),
+    fn(db) {
+      let _ = sqliter.execute(db, _table(), value.none())?
+      let assert Ok(values) = books.from_form(form.Fields([
+        #("title", "Dune"),
+        #("pages", "412"),
+        #("price", "9.5"),
+        #("in_print", "true"),
+        #("published_on", "1965-08-01")
+      ]))
+      let created = books.insert(db, values)?
+      let listed = books.all(db)?
+      let changed = books.from_json(
+        JObject([#("pages", JInt(500))]),
+        created.values
+      )
+      books.change(db, created.id, changed)?
+      let found = books.find(db, created.id)?
+      books.delete(db, created.id)?
+      let gone = books.find(db, created.id)?
+      Ok(#(created, listed, found, gone))
+    }
+  )
+  let assert Ok(#(created, listed, found, gone)) = result
+  assert created.id == 1
+  assert listed == [created]
+  assert created.get("in_print") == JBool(True)
+  assert created.get("price") == JFloat(9.5)
+  assert created.get("summary") == JNull()
+  let assert Some(found) = found
+  assert found.get("pages") == JInt(500)
+  assert found.get("title") == JString("Dune")
+  assert gone == None
+}
+
+test "the input schema requires required fields, allows null optionals and checks dates" {
+  let input = _books().input_schema(False)
+  let good = JObject([
+    #("title", JString("Dune")),
+    #("summary", JNull()),
+    #("pages", JInt(412)),
+    #("published_on", JString("1965-08-01"))
+  ])
+  assert schema.check(input, good) == []
+  let bad = JObject([
+    #("title", JString("")),
+    #("pages", JNull()),
+    #("published_on", JString("soon")),
+    #("isbn", JString("x"))
+  ])
+  assert _pointers(schema.check(input, bad)) ==
+  ["#/title", "#/pages", "#/published_on", "#/isbn"]
+  assert schema.check(_books().input_schema(True), JObject([])) == []
+}
+
+_pointers(errors: List(FieldError)) -> List(String) {
+  list.map(errors, fn(error: FieldError) { error.pointer })
+}

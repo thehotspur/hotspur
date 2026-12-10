@@ -1,0 +1,402 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Generate a Pooka model with a Norman mapping and row decoder.
+
+module model_generator
+
+import hotspur/development
+import plurally
+import pooka/file
+import pooka/int
+import pooka/list
+import pooka/result
+import pooka/string
+import tome
+
+/// A declared field. `kind` is `string`, `text`, `int`, `float`, `bool` or
+/// `date`; an `optional` field may be NULL; a `reference` is a foreign key.
+class Field(
+  name: String,
+  kind: String,
+  optional: Bool,
+  reference: Option(#(String, String))
+)
+
+/// The field types a declaration may use.
+kinds() -> List(String) {
+  ["string", "text", "int", "float", "bool", "date"]
+}
+
+/// Generate a Norman model, its migrations and a test, from a model name
+/// such as `BlogPost` and field definitions such as `title:string`.
+generate(model: String, definitions: List(String)) -> Result(Nil, String) {
+  let fields = list.try_map(definitions, field)?
+  let names = list.map(fields, fn(field) { field.name })
+  let slug = plurally.snake(model)
+  match _class_name(model) && _identifier(slug) && names == list.unique(names) {
+    False -> Error("Use a capitalized model and unique field names")
+    True -> match fields {
+      [key, ..columns] -> match key.reference {
+        None if key.optional || key.kind != "int" && key.kind != "string" -> Error(
+          "The first field is the lookup key: use a required int or string"
+        )
+        None -> _write(model, slug, key, columns)
+        Some(_) -> Error(
+          "Supply an int or string primary key before foreign fields"
+        )
+      }
+      [] -> Error(
+        "Supply a lookup key and fields, such as slug:string title:string"
+      )
+    }
+  }
+}
+
+_class_name(name: String) -> Bool {
+  match string.to_list(name) {
+    [first, ..] -> first >= 65 && first <= 90
+    _ -> False
+  }
+}
+
+/// Read one `name:type` declaration, optionally ending in `:optional`, or
+/// `name:references:table.key` for a foreign key.
+field(definition: String) -> Result(Field, String) {
+  match string.split(definition, ":") {
+    [name, "references", target] -> match string.split(target, ".") {
+      [table, key] -> match _identifier(name) && _identifier(table) && _identifier(
+        key
+      ) {
+        True -> Ok(Field(name, "int", False, Some(#(table, key))))
+        False -> Error("Use valid names in field:references:table.key")
+      }
+      _ -> Error("Use field:references:table.key for a foreign key")
+    }
+    [name, kind] -> _typed(definition, name, kind, False)
+    [name, kind, "optional"] -> match kind {
+      "bool" -> Error(
+        "A bool field cannot be optional: an unticked box is false: " + definition
+      )
+      _ -> _typed(definition, name, kind, True)
+    }
+    _ -> Error("Expected field:type or field:type:optional: " + definition)
+  }
+}
+
+_typed(definition: String, name: String, kind: String, optional: Bool) -> Result(
+  Field,
+  String
+) {
+  match #(_identifier(name) && name != "id", list.contains(kinds(), kind)) {
+    #(False, _) -> Error(
+      "Use a lowercase field name other than id: " + definition
+    )
+    #(True, False) -> Error(
+      "Unsupported field: " + definition + ". Use string, text, int, float, bool or date."
+    )
+    #(True, True) -> Ok(Field(name, kind, optional, None))
+  }
+}
+
+_identifier(name: String) -> Bool {
+  match string.to_list(name) {
+    [first, ..rest] if first >= 97 && first <= 122 -> list.all(rest, fn(c) {
+      c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 95
+    }) && !list.contains(
+      [
+        "class",
+        "type",
+        "let",
+        "fn",
+        "module",
+        "import",
+        "match",
+        "new",
+        "test",
+        "self",
+        "is",
+        "as",
+        "with",
+        "var",
+        "external",
+        "interface",
+        "if",
+        "else",
+        "actor",
+        "be",
+        "panic",
+        "super",
+        "continue",
+        "break",
+        "loop",
+        "assert",
+        "todo",
+        "enum"
+      ],
+      name
+    )
+    _ -> False
+  }
+}
+
+_write(model: String, slug: String, key: Field, columns: List(Field)) -> Result(
+  Nil,
+  String
+) {
+  let manifest = result.map_error(file.read("pooka.toml"), fn(_) {
+    "Could not read pooka.toml"
+  })?
+  let config = result.map_error(tome.parse(manifest), fn(_) {
+    "Invalid pooka.toml"
+  })?
+  match tome.get(config, "name") {
+    Some(tome.TString(package)) -> {
+      let _ = match _identifier(package) {
+        True -> Ok(Nil)
+        False -> Error("Invalid project name in pooka.toml")
+      }?
+      let folder = "src/" + package + "/models"
+      let path = folder + "/" + slug + ".pooka"
+      let migrations = development.migration_files()?
+      let number = list.fold(migrations, 0, fn(highest, name) {
+        match string.split(name, "_") {
+          [prefix, ..] -> match int.parse(prefix) {
+            Ok(n) if n > highest -> n
+            _ -> highest
+          }
+          [] -> highest
+        }
+      }) + 1
+      let table = plurally.plural(slug)
+      let migration = "priv/migrations/" + int.to_string(number) + "_create_" + table
+      let test_path = "test/" + slug + ".spec.pooka"
+      let entries = [
+        #(path, source(model, slug, key, columns)),
+        #(migration + ".sql", _up(table, key, columns)),
+        #(migration + ".down.sql", "DROP TABLE " + _quoted(table) + ";\n"),
+        #(test_path, _model_test(package, model, slug, migration, key, columns))
+      ]
+      let _ = list.try_map(entries, fn(entry) { _free(entry.0) })?
+      let _ = result.map_error(file.create_directories(folder), fn(_) {
+        "Could not create " + folder
+      })?
+      let _ = result.map_error(file.create_directories("test"), fn(_) {
+        "Could not create test"
+      })?
+      let _ = list.try_map(entries, fn(entry) {
+        result.map_error(file.write(entry.0, entry.1), fn(_) {
+          "Could not write " + entry.0
+        })
+      })?
+      Ok(Nil)
+    }
+    _ -> Error("Missing project name in pooka.toml")
+  }
+}
+
+/// The model module: a class, its Norman model and its row decoder.
+source(model: String, slug: String, key: Field, columns: List(Field)) -> String {
+  let fields = [key, ..columns]
+  let arguments = list.map(fields, fn(field) {
+    field.name + ": " + _type(field)
+  }) |> string.join(", ")
+  let declarations = list.map(fields, fn(field) { _descriptor(model, field) }) |> string.join(
+    "\n"
+  )
+  let codecs = list.map(columns, fn(field) {
+    "field_" + field.name + "().field()"
+  }) |> string.join(", ")
+  let decode = list.map(fields, fn(field) {
+    "      let " + field.name + " = field_" + field.name + "().read(_row)?\n"
+  }) |> string.join("")
+  let values = list.map(fields, fn(field) { field.name }) |> string.join(", ")
+  let table = plurally.plural(slug)
+  "//// Portable Norman schema for " + table + ". Add its table in a migration.\nmodule " + slug +
+  "\n\nimport norman\nimport norman/sqlite\nimport sqliter\nimport sqliter/error\n" +
+  "\nclass " + model + "(" + arguments + ")\n\n" + declarations +
+  "\nschema() -> norman.Schema(" + model + ", " + _type(key) + ") {\n" +
+  "  norman.schema(\"" + table + "\", norman.PrimaryKey(field_" + key.name + "(), False), [" + codecs +
+  "], fn(_row) {\n" + decode +
+  "      Ok(" + model + "(" + values + "))\n    })\n}\n\n" +
+  table + "(db: sqliter.Session) -> norman.Repository(" + model + ", " + _type(
+    key
+  ) + ", error.Error) {\n" +
+  "  sqlite.table(db, schema())\n}\n"
+}
+
+_quoted(name: String) -> String {
+  "\"" + name + "\""
+}
+
+/// One column of a CREATE TABLE statement.
+column(field: Field) -> String {
+  let kind = match field.kind {
+    "int" -> " INTEGER"
+    "bool" -> " INTEGER"
+    "float" -> " REAL"
+    _ -> " TEXT"
+  }
+  let nullable = match #(field.optional, field.kind) {
+    #(True, _) -> ""
+    #(False, "bool") -> " NOT NULL DEFAULT 0"
+    _ -> " NOT NULL"
+  }
+  let reference = match field.reference {
+    None -> ""
+    Some(#(table, key)) -> " REFERENCES " + _quoted(table) + " (" + _quoted(
+      key
+    ) + ")"
+  }
+  _quoted(field.name) + kind + nullable + reference
+}
+
+_up(table: String, key: Field, columns: List(Field)) -> String {
+  let names = list.append(
+    list.map([key, ..columns], column),
+    "PRIMARY KEY (" + _quoted(key.name) + ")"
+  )
+  "CREATE TABLE " + _quoted(table) + " (" + string.join(names, ", ") + ");\n"
+}
+
+_model_test(
+  package: String,
+  model: String,
+  slug: String,
+  migration: String,
+  key: Field,
+  columns: List(Field)
+) -> String {
+  let values = list.map([key, ..columns], fn(field) {
+    let sample = match field.kind {
+      "int" -> "1"
+      "float" -> "1.5"
+      "bool" -> "True"
+      "date" -> "\"2026-01-31\""
+      _ -> "\"sample\""
+    }
+    match field.optional {
+      True -> "Some(" + sample + ")"
+      False -> sample
+    }
+  })
+  let first = match values {
+    [value, ..] -> value
+    [] -> "1"
+  }
+  let parents = list.unique(list.filter_map(columns, fn(field) {
+    field.reference
+  }))
+  let fixtures = list.map(parents, fn(parent) {
+    let #(table, key) = parent
+    "    let _ = sqliter.execute(db, \"CREATE TABLE IF NOT EXISTS " + table + " (" + key + " INTEGER PRIMARY KEY)\", value.none())?\n" +
+    "    let _ = sqliter.execute(db, \"INSERT OR IGNORE INTO " + table + " (" + key + ") VALUES (1)\", value.none())?\n"
+  }) |> string.join("")
+  "module " + slug + "_test\n\nimport " + package + "/models/" + slug +
+  "\nimport pooka/file\nimport sqliter\nimport sqliter/value\n\n" +
+  "test \"the model round trips through SQLite\" {\n" +
+  "  let assert Ok(schema) = file.read(\"" + migration + ".sql\")\n" +
+  "  let result = sqliter.with_connection(sqliter.Memory(), sqliter.defaults(), fn(db) {\n" +
+  fixtures + "    let _ = sqliter.execute(db, schema, value.none())?\n" +
+  "    let model = " + slug + "." + plurally.plural(slug) + "(db)\n" +
+  "    let entry = " + slug + "." + model + "(" + string.join(values, ", ") + ")\n" +
+  "    model.insert(entry)?\n    model.find(" + first + ")\n  })\n" +
+  "  assert result == Ok(Some(" + slug + "." + model + "(" + string.join(
+    values,
+    ", "
+  ) + ")))\n}\n"
+}
+
+_type(field: Field) -> String {
+  let base = match field.kind {
+    "int" -> "Int"
+    "float" -> "Float"
+    "bool" -> "Bool"
+    _ -> "String"
+  }
+  match field.optional {
+    True -> "Option(" + base + ")"
+    False -> base
+  }
+}
+
+_descriptor(model: String, field: Field) -> String {
+  let constructor = match #(field.optional, field.kind) {
+    #(True, "int") -> "optional_integer"
+    #(True, "float") -> "optional_real"
+    #(True, _) -> "optional_text"
+    #(False, "int") -> "integer_column"
+    #(False, "float") -> "real_column"
+    #(False, "bool") -> "boolean_column"
+    #(False, _) -> "text_column"
+  }
+  let descriptor = match constructor {
+    "text_column" -> "norman.TextColumn(" + model + ")"
+    _ -> "norman.Column(" + model + ", " + _type(field) + ")"
+  }
+  "field_" + field.name + "() -> " + descriptor + " {\n" +
+  "  norman." + constructor + "(\"" + field.name + "\", fn(record: " + model + ") { record." + field.name + " })\n}\n"
+}
+
+/// Generate a minimal controller and a test without registering a route.
+controller(model: String) -> Result(Nil, String) {
+  let slug = string.lowercase(model)
+  match _class_name(model) && _identifier(slug) {
+    False -> Error("Use a capitalized controller name such as Books")
+    True -> {
+      let manifest = result.map_error(file.read("pooka.toml"), fn(_) {
+        "Could not read pooka.toml"
+      })?
+      let config = result.map_error(tome.parse(manifest), fn(_) {
+        "Invalid pooka.toml"
+      })?
+      match tome.get(config, "name") {
+        Some(tome.TString(package)) -> _controller_files(package, model, slug)
+        _ -> Error("Missing project name in pooka.toml")
+      }
+    }
+  }
+}
+
+_controller_files(package: String, model: String, slug: String) -> Result(
+  Nil,
+  String
+) {
+  match _identifier(package) {
+    False -> Error("Invalid project name in pooka.toml")
+    True -> {
+      let folder = "src/" + package + "/controllers"
+      let module_name = slug + "_controller"
+      let source = folder + "/" + module_name + ".pooka"
+      let test_path = "test/" + module_name + ".spec.pooka"
+      let _ = _free(source)?
+      let _ = _free(test_path)?
+      let _ = result.map_error(file.create_directories(folder), fn(_) {
+        "Could not create " + folder
+      })?
+      let _ = result.map_error(file.create_directories("test"), fn(_) {
+        "Could not create test"
+      })?
+      let _ = result.map_error(
+        file.write(
+          source,
+          "module " + module_name + "\n\nimport pooka/http\n\nclass " + model + " {\n  index(_request: http.Request) -> http.Response {\n    http.text(200, \"" + model + "\")\n  }\n}\n"
+        ),
+        fn(_) { "Could not write " + source }
+      )?
+      result.map_error(
+        file.write(
+          test_path,
+          "module " + module_name + "_test\n\nimport " + package + "/controllers/" + module_name + ".{" + model + "}\nimport pooka/http\n\ntest \"the controller responds successfully\" {\n  assert " + model + "().index(http.default_request()).status == 200\n}\n"
+        ),
+        fn(_) { "Could not write " + test_path }
+      )
+    }
+  }
+}
+
+_free(path: String) -> Result(Nil, String) {
+  match file.exists(path) {
+    Ok(False) -> Ok(Nil)
+    _ -> Error("File already exists or could not be checked: " + path)
+  }
+}

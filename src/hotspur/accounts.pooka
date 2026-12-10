@@ -1,0 +1,810 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Accounts with email and password: sign up, sign in, sign out, and
+//// reset a forgotten password by link.
+////
+//// The accounts live in the app's own database, in a `users` table and a
+//// `sign_in_attempts` table that `hotspur auth install` creates with a
+//// migration. Passwords are hashed with Keystone (PBKDF2-SHA256, 600,000
+//// rounds), and reset links are signed tokens that expire after an hour
+//// and stop working once the password changes.
+////
+//// ```pooka
+//// module main
+////
+//// import hotspur as server
+//// import hotspur/accounts
+//// import hotspur/session
+//// import pooka/http
+//// import pooka/list
+//// import sqliter
+////
+//// main() {
+////   let key = "a secret of at least thirty-two bytes"
+////   let outcome = sqliter.with_connection(sqliter.Memory(), sqliter.defaults(), fn(db) {
+////     let _ = sqliter.execute_script(db, accounts.migration())
+////     let users = accounts.setup(db, [key])
+////     let assert Ok(sessions) = session.signed(session.local(), [key])
+////     let routes = [server.get("/", fn(_request) { http.text(200, "Home") })]
+////     let application = server.Application(
+////       list.concat(routes, users.routes()),
+////       [sessions.middleware()],
+////       [],
+////       server.Environment.Test,
+////       True
+////     )
+////     Ok(list.length(application.routes) > 1)
+////   })
+////   assert outcome == Ok(True)
+//// }
+//// ```
+////
+//// The pages are `/sign-up`, `/sign-in`, `/sign-out` (POST),
+//// `/password/forgot` and `/password/reset`. They need the session
+//// middleware, which `auth.sign_in` writes to.
+////
+//// Protect an action with `auth.required`, and read who is signed in with
+//// `users.current()`:
+////
+//// ```pooka
+//// module main
+////
+//// import hotspur as app
+//// import hotspur/auth
+//// import pooka/http
+////
+//// main() {
+////   let settings = app.get("/settings", auth.required(fn(_request) {
+////     http.text(200, "Your settings")
+////   }))
+////   let handle = app.handler(app.Application([settings], [], [], app.Environment.Test, False))
+////   let assert Ok(request) = http.get("http://127.0.0.1/settings")
+////   // Someone not signed in is sent to sign in.
+////   assert handle(request).status == 303
+//// }
+//// ```
+////
+//// Failed sign-ins are counted per address (and per client, behind a
+//// trusted proxy): after ten in fifteen minutes that address answers 429
+//// until the window passes. Reset requests are limited the same way, so
+//// the form cannot be used to flood someone's inbox.
+////
+//// Reset links need a way to reach people. `with_mailer` takes a function
+//// that sends one; without it, the link is printed to the server log,
+//// which suits development. Set `SITE_URL` in production so links point
+//// at the real site rather than whatever host a request named.
+
+module accounts
+
+import hotspur as app
+import hotspur/auth
+import hotspur/form
+import hotspur/security
+import hotspur/theme
+import keystone/password
+import keystone/token
+import pooka/env
+import pooka/http
+import pooka/int
+import pooka/io
+import pooka/list
+import pooka/string
+import pooka/time
+import pooka/uri
+import sqliter
+import sqliter/row
+import sqliter/value
+
+/// Someone with an account.
+class User(id: Int, email: String)
+
+/// The settings and collaborators of the account pages.
+class Accounts(
+  db: sqliter.Session,
+  secrets: List(String),
+  open: Bool,
+  home: String,
+  min_length: Int,
+  mailer: fn(String, String) -> Result(Nil, String),
+  layout: fn(String, String) -> String
+) {
+  /// Turn off `/sign-up`, for apps where accounts are made another way.
+  closed() -> Accounts {
+    Accounts(db, secrets, False, home, min_length, mailer, layout)
+  }
+
+  /// Where people go after signing in or up when no page sent them (`/`).
+  after_sign_in(path: String) -> Accounts {
+    Accounts(db, secrets, open, path, min_length, mailer, layout)
+  }
+
+  /// The shortest password accepted; 12 unless set.
+  with_min_length(length: Int) -> Accounts {
+    Accounts(db, secrets, open, home, int.max(length, 8), mailer, layout)
+  }
+
+  /// How a reset link reaches its owner: `send(email, link)`.
+  with_mailer(send: fn(String, String) -> Result(Nil, String)) -> Accounts {
+    Accounts(db, secrets, open, home, min_length, send, layout)
+  }
+
+  /// Put the pages in the app's own layout: `wrap(title, body_html)`
+  /// returns the whole document.
+  with_layout(wrap: fn(String, String) -> String) -> Accounts {
+    Accounts(db, secrets, open, home, min_length, mailer, wrap)
+  }
+
+  send(email: String, link: String) -> Result(Nil, String) {
+    mailer(email, link)
+  }
+
+  page(title: String, body: String) -> String {
+    layout(title, body)
+  }
+
+  /// The routes for every page.
+  routes() -> List(app.Route) {
+    _routes(Accounts(db, secrets, open, home, min_length, mailer, layout))
+  }
+
+  /// The signed-in user, inside a request that has the session middleware.
+  current() -> Option(User) {
+    match auth.user() {
+      Some(id) -> match int.parse(id) {
+        Ok(number) -> _by_id(db, number)
+        Error(_) -> None
+      }
+      None -> None
+    }
+  }
+}
+
+/// Account pages for `db`, signing reset links with `secrets` (the app's
+/// `SECRET_KEY_BASE` keys, newest first).
+setup(db: sqliter.Session, secrets: List(String)) -> Accounts {
+  Accounts(db, secrets, True, "/", 12, _log_link, _page)
+}
+
+/// The migration `hotspur auth install` writes.
+migration() -> String {
+  "CREATE TABLE users (\n  id INTEGER PRIMARY KEY,\n  email TEXT NOT NULL UNIQUE COLLATE NOCASE,\n  password_digest TEXT NOT NULL,\n  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,\n  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP\n);\n\nCREATE TABLE sign_in_attempts (\n  key TEXT NOT NULL,\n  at INTEGER NOT NULL\n);\n\nCREATE INDEX sign_in_attempts_key_at ON sign_in_attempts (key, at);\n"
+}
+
+/// Undoing `migration()`.
+migration_down() -> String {
+  "DROP TABLE sign_in_attempts;\nDROP TABLE users;\n"
+}
+
+// --- routes -------------------------------------------------------------------
+
+_routes(accounts: Accounts) -> List(app.Route) {
+  let joining = match accounts.open {
+    True -> [
+      app.get("/sign-up", fn(request) {
+        _sign_up_page(accounts, request, "", "", 200)
+      }),
+      app.post("/sign-up", fn(request) { _sign_up(accounts, request) })
+    ]
+    False -> []
+  }
+  list.concat(
+    joining,
+    [
+      app.get("/sign-in", fn(request) {
+        _sign_in_page(accounts, request, "", "", 200)
+      }),
+      app.post("/sign-in", fn(request) { _sign_in(accounts, request) }),
+      app.post("/sign-out", fn(request) {
+        form.submit(request, fn(_) {
+          auth.sign_out()
+          http.redirect("/sign-in")
+        })
+      }),
+      app.get("/password/forgot", fn(request) {
+        _forgot_page(accounts, request, "", 200)
+      }),
+      app.post("/password/forgot", fn(request) { _forgot(accounts, request) }),
+      app.get("/password/reset", fn(request) {
+        let link = match request.query_param("token") {
+          Some(found) -> found
+          None -> ""
+        }
+        match _reset_user(accounts, link) {
+          Some(_) -> _reset_page(accounts, request, link, "", 200)
+          None -> _expired(accounts, request)
+        }
+      }),
+      app.post("/password/reset", fn(request) { _reset(accounts, request) })
+    ]
+  )
+}
+
+_sign_up(accounts: Accounts, request: http.Request) -> http.Response {
+  form.submit(request, fn(fields) {
+    let email = _normal(fields.get("email"))
+    let secret = fields.get("password")
+    match _password_problem(
+      accounts,
+      secret,
+      fields.get("password_confirmation")
+    ) {
+      _ if !_looks_like_email(email) -> _sign_up_page(
+        accounts,
+        request,
+        email,
+        "Enter a valid email address.",
+        422
+      )
+      Some(problem) -> _sign_up_page(accounts, request, email, problem, 422)
+      None -> match _by_email(accounts.db, email) {
+        Some(_) -> _sign_up_page(
+          accounts,
+          request,
+          email,
+          "That email already has an account. Sign in, or reset its password.",
+          422
+        )
+        None -> match password.hash(secret) {
+          Error(_) -> _sign_up_page(
+            accounts,
+            request,
+            email,
+            "Choose another password.",
+            422
+          )
+          Ok(digest) -> match sqliter.query(
+            accounts.db,
+            "INSERT INTO users (email, password_digest) VALUES (?, ?) RETURNING id",
+            value.Positional([value.Text(email), value.Text(digest)])
+          ) {
+            Ok([found]) -> match row.integer(found, 0) {
+              Ok(id) -> _signed_in(accounts, request, id)
+              Error(_) -> _sign_up_page(
+                accounts,
+                request,
+                email,
+                "The account could not be saved.",
+                500
+              )
+            }
+            _ -> _sign_up_page(
+              accounts,
+              request,
+              email,
+              "The account could not be saved.",
+              422
+            )
+          }
+        }
+      }
+    }
+  })
+}
+
+_sign_in(accounts: Accounts, request: http.Request) -> http.Response {
+  form.submit(request, fn(fields) {
+    let email = _normal(fields.get("email"))
+    let secret = fields.get("password")
+    let keys = _attempt_keys("sign-in", email, request)
+    match _throttled(accounts.db, keys, 10, 900) {
+      True -> _sign_in_page(
+        accounts,
+        request,
+        email,
+        "Too many attempts. Wait a few minutes, then try again.",
+        429
+      )
+      False -> {
+        let found = _credentials(accounts.db, email)
+        let matched = match found {
+          Some(#(_, digest)) -> password.verify(secret, digest)
+          None -> password.verify_missing(secret)
+        }
+        match #(matched, found) {
+          #(True, Some(#(id, digest))) -> {
+            _forget(accounts.db, keys)
+            // A hash made with fewer rounds is made again, now that the
+            // password is known.
+            let _ = match password.needs_rehash(digest) {
+              True -> _set_password(accounts.db, id, secret)
+              False -> Ok(Nil)
+            }
+            _signed_in(accounts, request, id)
+          }
+          _ -> {
+            _remember(accounts.db, keys)
+            _sign_in_page(
+              accounts,
+              request,
+              email,
+              "That email and password do not match.",
+              422
+            )
+          }
+        }
+      }
+    }
+  })
+}
+
+_forgot(accounts: Accounts, request: http.Request) -> http.Response {
+  form.submit(request, fn(fields) {
+    let email = _normal(fields.get("email"))
+    let keys = _attempt_keys("reset", email, request)
+    match _throttled(accounts.db, keys, 5, 3600) {
+      True -> _forgot_page(
+        accounts,
+        request,
+        "Too many requests. Try again later.",
+        429
+      )
+      False -> {
+        _remember(accounts.db, keys)
+        let _ = match _credentials(accounts.db, email) {
+          Some(#(id, digest)) -> {
+            let link = _site(request) + "/password/reset?token=" + uri.percent_encode(
+              token.sign(
+                _secret(accounts),
+                "password-reset",
+                int.to_string(id),
+                digest,
+                3600
+              )
+            )
+            accounts.send(email, link)
+          }
+          None -> Ok(Nil)
+        }
+        // The same answer either way, so the form does not reveal who
+        // has an account.
+        http.html(
+          200,
+          accounts.page(
+            "Check your email",
+            "<h1>Check your email</h1><p>If " + _e(email) + " has an account, a link to choose a new password is on its way. It works for one hour.</p><p><a href=\"/sign-in\">Back to sign in</a></p>"
+          )
+        )
+      }
+    }
+  })
+}
+
+_reset(accounts: Accounts, request: http.Request) -> http.Response {
+  form.submit(request, fn(fields) {
+    let link = fields.get("token")
+    match _reset_user(accounts, link) {
+      None -> _expired(accounts, request)
+      Some(id) -> match _password_problem(
+        accounts,
+        fields.get("password"),
+        fields.get("password_confirmation")
+      ) {
+        Some(problem) -> _reset_page(accounts, request, link, problem, 422)
+        None -> match _set_password(accounts.db, id, fields.get("password")) {
+          Ok(_) -> _signed_in(accounts, request, id)
+          Error(_) -> _reset_page(
+            accounts,
+            request,
+            link,
+            "The password could not be saved.",
+            422
+          )
+        }
+      }
+    }
+  })
+}
+
+// The user a reset link is for, while it is still good.
+_reset_user(accounts: Accounts, link: String) -> Option(Int) {
+  match token.peek(link) {
+    Ok(subject) -> match int.parse(subject) {
+      Ok(id) -> match _digest(accounts.db, id) {
+        Some(digest) -> match token.verify(
+          accounts.secrets,
+          "password-reset",
+          link,
+          digest
+        ) {
+          Ok(_) -> Some(id)
+          Error(_) -> None
+        }
+        None -> None
+      }
+      Error(_) -> None
+    }
+    Error(_) -> None
+  }
+}
+
+_signed_in(accounts: Accounts, request: http.Request, id: Int) -> http.Response {
+  match auth.sign_in(int.to_string(id)) {
+    Ok(_) -> http.redirect(auth.return_to(request, accounts.home))
+    Error(_) -> http.text(500, "Signing in needs the session middleware.")
+  }
+}
+
+// --- pages --------------------------------------------------------------------
+
+_sign_up_page(
+  accounts: Accounts,
+  request: http.Request,
+  email: String,
+  problem: String,
+  status: Int
+) -> http.Response {
+  let token = form.token(request)
+  let body = "<h1>Create an account</h1>" + _problem(problem) +
+  "<form method=\"post\" action=\"/sign-up" + _carry(request) + "\" class=\"account\">" + _csrf(
+    token
+  ) +
+  _field("email", "Email", "email", email, "email") +
+  _field("password", "Password", "password", "", "new-password") +
+  "<p class=\"hint\">At least " + int.to_string(accounts.min_length) + " characters.</p>" +
+  _field(
+    "password_confirmation",
+    "Confirm password",
+    "password",
+    "",
+    "new-password"
+  ) +
+  "<button class=\"button primary\">Create account</button></form>" +
+  "<p>Already have an account? <a href=\"/sign-in" + _carry(request) + "\">Sign in</a></p>"
+  form.protect(
+    request,
+    http.html(status, accounts.page("Create an account", body)),
+    token
+  )
+}
+
+_sign_in_page(
+  accounts: Accounts,
+  request: http.Request,
+  email: String,
+  problem: String,
+  status: Int
+) -> http.Response {
+  let token = form.token(request)
+  let joining = match accounts.open {
+    True -> "<p>New here? <a href=\"/sign-up" + _carry(request) + "\">Create an account</a></p>"
+    False -> ""
+  }
+  let body = "<h1>Sign in</h1>" + _problem(problem) +
+  "<form method=\"post\" action=\"/sign-in" + _carry(request) + "\" class=\"account\">" + _csrf(
+    token
+  ) +
+  _field("email", "Email", "email", email, "username") +
+  _field("password", "Password", "password", "", "current-password") +
+  "<button class=\"button primary\">Sign in</button></form>" +
+  "<p><a href=\"/password/forgot\">Forgot your password?</a></p>" + joining
+  let response = http.html(status, accounts.page("Sign in", body))
+  let response = match status {
+    429 -> response.with_header("retry-after", "900")
+    _ -> response
+  }
+  form.protect(request, response, token)
+}
+
+_forgot_page(
+  accounts: Accounts,
+  request: http.Request,
+  problem: String,
+  status: Int
+) -> http.Response {
+  let token = form.token(request)
+  let body = "<h1>Forgot your password?</h1>" + _problem(problem) +
+  "<p>Enter your email and we will send a link to choose a new one.</p>" +
+  "<form method=\"post\" action=\"/password/forgot\" class=\"account\">" + _csrf(
+    token
+  ) +
+  _field("email", "Email", "email", "", "email") +
+  "<button class=\"button primary\">Send link</button></form><p><a href=\"/sign-in\">Back to sign in</a></p>"
+  form.protect(
+    request,
+    http.html(status, accounts.page("Forgot your password?", body)),
+    token
+  )
+}
+
+_reset_page(
+  accounts: Accounts,
+  request: http.Request,
+  link: String,
+  problem: String,
+  status: Int
+) -> http.Response {
+  let token = form.token(request)
+  let body = "<h1>Choose a new password</h1>" + _problem(problem) +
+  "<form method=\"post\" action=\"/password/reset\" class=\"account\">" + _csrf(
+    token
+  ) +
+  "<input type=\"hidden\" name=\"token\" value=\"" + _e(link) + "\">" +
+  _field("password", "New password", "password", "", "new-password") +
+  "<p class=\"hint\">At least " + int.to_string(accounts.min_length) + " characters.</p>" +
+  _field(
+    "password_confirmation",
+    "Confirm password",
+    "password",
+    "",
+    "new-password"
+  ) +
+  "<button class=\"button primary\">Save password</button></form>"
+  // The token is in this page's address, so Referer headers carry it only
+  // to this site. (no-referrer would send the form with Origin: null,
+  // which the cross-site check refuses.)
+  form.protect(
+    request,
+    http.html(status, accounts.page("Choose a new password", body)).with_header(
+      "referrer-policy",
+      "same-origin"
+    ),
+    token
+  )
+}
+
+_expired(accounts: Accounts, request: http.Request) -> http.Response {
+  let _ = request
+  http.html(
+    410,
+    accounts.page(
+      "Link expired",
+      "<h1>This link no longer works</h1><p>Reset links work for one hour, and only until the password is changed.</p><p><a href=\"/password/forgot\">Send a new link</a></p>"
+    )
+  ).with_header("referrer-policy", "same-origin")
+}
+
+_page(title: String, body: String) -> String {
+  "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>" + _e(
+    title
+  ) + "</title><style>" + theme.css() +
+  "main.account-page{max-width:26rem;margin:4rem auto;padding:0 1.25rem}.account{display:grid;gap:.4rem;margin:1.25rem 0}.account label{margin-top:.6rem}.account button{margin-top:1rem}.hint{margin:0;color:var(--muted);font-size:.85rem}.problem{color:var(--delete)}" +
+  "</style></head><body><main class=\"sheet account-page\">" + body + "</main></body></html>"
+}
+
+_field(
+  name: String,
+  label: String,
+  kind: String,
+  current: String,
+  complete: String
+) -> String {
+  "<label for=\"" + name + "\">" + label + "</label><input id=\"" + name + "\" name=\"" + name + "\" type=\"" + kind +
+  "\" value=\"" + _e(current) + "\" autocomplete=\"" + complete + "\" required>"
+}
+
+_csrf(token: String) -> String {
+  "<input type=\"hidden\" name=\"_csrf\" value=\"" + token + "\">"
+}
+
+_problem(problem: String) -> String {
+  match problem {
+    "" -> ""
+    found -> "<p class=\"problem\" role=\"alert\">" + _e(found) + "</p>"
+  }
+}
+
+// Keep `?return_to=` on links and forms between the account pages.
+_carry(request: http.Request) -> String {
+  match request.query_param("return_to") {
+    Some(path) if auth.local_path(path) -> "?return_to=" + uri.percent_encode(
+      path
+    )
+    _ -> ""
+  }
+}
+
+// --- checks -------------------------------------------------------------------
+
+_normal(email: String) -> String {
+  string.lowercase(string.trim(email))
+}
+
+_looks_like_email(email: String) -> Bool {
+  match string.split(email, "@") {
+    [name, domain] -> name != "" && string.contains(domain, ".") && string.byte_size(
+      email
+    ) <= 254 && !string.contains(
+      email,
+      " "
+    )
+    _ -> False
+  }
+}
+
+_password_problem(accounts: Accounts, secret: String, again: String) -> Option(
+  String
+) {
+  match True {
+    _ if string.length(secret) < accounts.min_length -> Some(
+      "Use at least " + int.to_string(accounts.min_length) + " characters."
+    )
+    _ if string.byte_size(secret) > password.max_length() -> Some(
+      "That password is too long."
+    )
+    _ if secret != again -> Some("The two passwords differ.")
+    _ -> None
+  }
+}
+
+// --- storage ------------------------------------------------------------------
+
+_credentials(db: sqliter.Session, email: String) -> Option(#(Int, String)) {
+  match sqliter.query(
+    db,
+    "SELECT id, password_digest FROM users WHERE email = ?",
+    value.Positional([value.Text(email)])
+  ) {
+    Ok([found]) -> match #(row.integer(found, 0), row.text(found, 1)) {
+      #(Ok(id), Ok(digest)) -> Some(#(id, digest))
+      _ -> None
+    }
+    _ -> None
+  }
+}
+
+_digest(db: sqliter.Session, id: Int) -> Option(String) {
+  match sqliter.query(
+    db,
+    "SELECT password_digest FROM users WHERE id = ?",
+    value.Positional([value.Integer(id)])
+  ) {
+    Ok([found]) -> match row.text(found, 0) {
+      Ok(digest) -> Some(digest)
+      Error(_) -> None
+    }
+    _ -> None
+  }
+}
+
+_by_id(db: sqliter.Session, id: Int) -> Option(User) {
+  match sqliter.query(
+    db,
+    "SELECT id, email FROM users WHERE id = ?",
+    value.Positional([value.Integer(id)])
+  ) {
+    Ok([found]) -> match #(row.integer(found, 0), row.text(found, 1)) {
+      #(Ok(id), Ok(email)) -> Some(User(id, email))
+      _ -> None
+    }
+    _ -> None
+  }
+}
+
+_by_email(db: sqliter.Session, email: String) -> Option(Int) {
+  match _credentials(db, email) {
+    Some(#(id, _)) -> Some(id)
+    None -> None
+  }
+}
+
+_set_password(db: sqliter.Session, id: Int, secret: String) -> Result(
+  Nil,
+  String
+) {
+  match password.hash(secret) {
+    Ok(digest) -> match sqliter.execute(
+      db,
+      "UPDATE users SET password_digest = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      value.Positional([value.Text(digest), value.Integer(id)])
+    ) {
+      Ok(_) -> Ok(Nil)
+      Error(_) -> Error("could not save")
+    }
+    Error(_) -> Error("unusable password")
+  }
+}
+
+// --- throttling ---------------------------------------------------------------
+
+// The address, and the client when a trusted proxy names it.
+_attempt_keys(kind: String, email: String, request: http.Request) -> List(
+  String
+) {
+  let client = match #(
+    security.proxy_trusted(),
+    request.header("x-forwarded-for")
+  ) {
+    #(True, Some(chain)) -> match list.last(string.split(chain, ",")) {
+      Some(found) if string.trim(found) != "" -> [
+        kind + " client:" + string.trim(found)
+      ]
+      _ -> []
+    }
+    _ -> []
+  }
+  [kind + " email:" + email, ..client]
+}
+
+_throttled(db: sqliter.Session, keys: List(String), limit: Int, window: Int) -> Bool {
+  let since = _now() - window
+  let _ = sqliter.execute(
+    db,
+    "DELETE FROM sign_in_attempts WHERE at < ?",
+    value.Positional([value.Integer(_now() - 86400)])
+  )
+  list.any(keys, fn(key) {
+    match sqliter.query(
+      db,
+      "SELECT COUNT(*) FROM sign_in_attempts WHERE key = ? AND at > ?",
+      value.Positional([value.Text(key), value.Integer(since)])
+    ) {
+      Ok([found]) -> match row.integer(found, 0) {
+        Ok(count) -> count >= limit
+        Error(_) -> False
+      }
+      _ -> False
+    }
+  })
+}
+
+_remember(db: sqliter.Session, keys: List(String)) -> Nil {
+  list.each(keys, fn(key) {
+    let _ = sqliter.execute(
+      db,
+      "INSERT INTO sign_in_attempts (key, at) VALUES (?, ?)",
+      value.Positional([value.Text(key), value.Integer(_now())])
+    )
+    Nil
+  })
+}
+
+_forget(db: sqliter.Session, keys: List(String)) -> Nil {
+  list.each(keys, fn(key) {
+    let _ = sqliter.execute(
+      db,
+      "DELETE FROM sign_in_attempts WHERE key = ?",
+      value.Positional([value.Text(key)])
+    )
+    Nil
+  })
+}
+
+_now() -> Int {
+  match int.divide(time.now().milliseconds, 1000) {
+    Ok(seconds) -> seconds
+    Error(_) -> 0
+  }
+}
+
+// --- links --------------------------------------------------------------------
+
+_secret(accounts: Accounts) -> String {
+  match accounts.secrets {
+    [newest, ..] -> newest
+    [] -> ""
+  }
+}
+
+// `SITE_URL` when set; otherwise the address this request came to.
+_site(request: http.Request) -> String {
+  match env.get("SITE_URL") {
+    Ok(Some(found)) if found != "" -> match string.ends_with(found, "/") {
+      True -> string.drop_end(found, 1)
+      False -> found
+    }
+    _ -> {
+      let port = match request.port {
+        Some(number) if number != 80 && number != 443 -> ":" + int.to_string(
+          number
+        )
+        _ -> ""
+      }
+      request.scheme + "://" + request.host + port
+    }
+  }
+}
+
+_log_link(email: String, link: String) -> Result(Nil, String) {
+  io.println(
+    "Password reset link for " + email + " (set accounts.with_mailer to email it): " + link
+  )
+  Ok(Nil)
+}
+
+_e(text: String) -> String {
+  text
+  |> string.replace("&", "&amp;")
+  |> string.replace("<", "&lt;")
+  |> string.replace(">", "&gt;")
+  |> string.replace("\"", "&quot;")
+}

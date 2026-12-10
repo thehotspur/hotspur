@@ -1,0 +1,1090 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// The HTTP entry point for a Hotspur application.
+//// Route declarations bind a method and path to a controller action.
+
+module hotspur
+
+import hotspur/managed
+import hotspur/assets
+import hotspur/budget
+import hotspur/config
+import hotspur/diagnostics
+import hotspur/live_reload
+import hotspur/navigation
+import hotspur/router
+import hiccup
+import hotspur/schema
+import hotspur/security
+import hotspur/upload as uploads_reader
+import hotspur/view
+import hotspur/welcome
+import pooka/http
+import pooka/int
+import pooka/json.{JObject, JString, Json}
+import pooka/list
+import pooka/otp/supervisor
+import pooka/string
+import whiplash
+import whiplash/body
+import whiplash/websocket/route as socket_route
+
+/// Declare JSON schemas alongside a named action for OpenAPI export.
+class Contract(summary: String, response: Json, request: Option(Json)) {
+  /// The status a successful call answers with: 200 unless changed with
+  /// `responding`.
+  status() -> Int {
+    200
+  }
+
+  /// Whether this operation documents a bearer token requirement.
+  bearer_required() -> Bool {
+    False
+  }
+
+  query_parameters() -> List(Json) {
+    []
+  }
+
+  failure_statuses() -> List(Int) {
+    []
+  }
+
+  /// Document authorization supplied by the application's middleware.
+  requiring_bearer() -> Contract {
+    _Documented(
+      summary,
+      response,
+      request,
+      status(),
+      True,
+      query_parameters(),
+      failure_statuses()
+    )
+  }
+
+  /// Document a success status other than 200.
+  responding(code: Int) -> Contract {
+    _Documented(
+      summary,
+      response,
+      request,
+      code,
+      bearer_required(),
+      query_parameters(),
+      failure_statuses()
+    )
+  }
+
+  /// Document the schema of an optional query parameter.
+  query_parameter(name: String, description: String, schema: Json) -> Contract {
+    let parameter = JObject([
+      #("name", JString(name)),
+      #("in", JString("query")),
+      #("description", JString(description)),
+      #("schema", schema)
+    ])
+    _Documented(
+      summary,
+      response,
+      request,
+      status(),
+      bearer_required(),
+      list.append(query_parameters(), parameter),
+      failure_statuses()
+    )
+  }
+
+  /// Document an additional problem response from this operation.
+  failing(code: Int) -> Contract {
+    _Documented(
+      summary,
+      response,
+      request,
+      status(),
+      bearer_required(),
+      query_parameters(),
+      [code, ..failure_statuses()]
+    )
+  }
+}
+
+class _Documented is Contract {
+  let code: Int
+  let bearer: Bool
+  let parameters: List(Json)
+  let failures: List(Int)
+
+  new(
+    summary: String,
+    response: Json,
+    request: Option(Json),
+    code: Int,
+    bearer: Bool,
+    parameters: List(Json),
+    failures: List(Int)
+  ) {
+    super.new(summary, response, request)
+    self.code = code
+    self.bearer = bearer
+    self.parameters = parameters
+    self.failures = failures
+  }
+
+  status() -> Int {
+    code
+  }
+
+  bearer_required() -> Bool {
+    bearer
+  }
+
+  query_parameters() -> List(Json) {
+    parameters
+  }
+
+  failure_statuses() -> List(Int) {
+    failures
+  }
+}
+
+/// One route: a method and a path pattern such as `/books/:id`, the action
+/// that answers it, an optional name for `url_for` and the routes table,
+/// and an optional contract for OpenAPI.
+class Route(
+  method: http.Method,
+  path: String,
+  action: fn(http.Request) -> http.Response,
+  name: Option(String),
+  contract: Option(Contract)
+) {
+  named(label: String) -> Route {
+    Route(method, path, action, Some(label), contract)
+  }
+
+  /// Attach a contract for OpenAPI and the API docs. A contract with a
+  /// request schema also checks every request body against it before the
+  /// action runs, answering 415, 400 or 422 as problem details.
+  documented(description: Contract) -> Route {
+    let checked = match description.request {
+      Some(expected) -> fn(request: http.Request) {
+        match schema.body(request, expected) {
+          Ok(_) -> action(request)
+          Error(response) -> response
+        }
+      }
+      None -> action
+    }
+    Route(method, path, checked, name, Some(description))
+  }
+
+  /// Accept bodies up to `bytes` on this route, below the listener's
+  /// `max_body`, which stays the ceiling. A larger declared length or body
+  /// gets 413 before the action runs.
+  ///
+  /// ```pooka
+  /// module main
+  ///
+  /// import hotspur as app
+  /// import pooka/bit_array
+  /// import pooka/http
+  /// import pooka/string
+  ///
+  /// main() {
+  ///   // This route accepts bodies of up to 16 KB.
+  ///   let route = app.post("/api/notes", fn(_request) { http.text(201, "Saved") })
+  ///     .limit_body(16384)
+  ///   let handle = app.handler(app.Application([route], [], [], app.Environment.Test, False))
+  ///   let assert Ok(request) = http.post("http://127.0.0.1/api/notes")
+  ///   let small = request.with_body(bit_array.from_string("a short note"))
+  ///   let large = request.with_body(bit_array.from_string(string.repeat("x", 20000)))
+  ///   assert handle(small).status == 201
+  ///   assert handle(large).status == 413
+  /// }
+  /// ```
+  limit_body(bytes: Int) -> Route {
+    let limited = fn(request: http.Request) {
+      match budget.body_within(request, bytes) {
+        True -> action(request)
+        False -> _refuse(
+          413,
+          "The request body is larger than this route accepts (" + int.to_string(
+            bytes
+          ) + " bytes)."
+        )
+      }
+    }
+    Route(method, path, limited, name, contract)
+  }
+
+  /// The same route with another action, for code that wraps actions,
+  /// such as instrumentation. It keeps the route's kind, so an upload route
+  /// stays one.
+  with_action(next: fn(http.Request) -> http.Response) -> Route {
+    Route(method, path, next, name, contract)
+  }
+
+  /// Read this route's body as a `multipart/form-data` upload, streaming
+  /// its files to disk. See `hotspur/upload`. Call `limit_body` after this
+  /// one to change the upload's size limit, `[uploads] max_bytes`.
+  accept_uploads() -> Route {
+    _UploadRoute(method, path, action, name, contract, None)
+  }
+
+  development_stream(_request: http.Request) -> Option(body.Stream) {
+    None
+  }
+
+  /// Whether this route takes uploads.
+  accepts_uploads() -> Bool {
+    False
+  }
+
+  /// The largest upload this route takes, when it sets its own.
+  upload_limit() -> Option(Int) {
+    None
+  }
+
+  /// The event stream this route answers with, if it is a stream route.
+  event_stream() -> Option(fn(http.Request) -> body.Stream) {
+    None
+  }
+
+  /// How this route opens a WebSocket, if it is a socket route.
+  websocket() -> Option(
+    fn(http.Request) -> Result(socket_route.Route, http.Response)
+  ) {
+    None
+  }
+}
+
+// A route served by a long-lived transport: a server-sent event stream or
+// a WebSocket. Whiplash claims these requests before the ordinary handler,
+// so the action only answers requests that are not an upgrade or a stream.
+class _TransportRoute is Route {
+  let stream: Option(fn(http.Request) -> body.Stream)
+  let socket: Option(
+    fn(http.Request) -> Result(socket_route.Route, http.Response)
+  )
+
+  new(
+    method: http.Method,
+    path: String,
+    action: fn(http.Request) -> http.Response,
+    name: Option(String),
+    contract: Option(Contract),
+    stream: Option(fn(http.Request) -> body.Stream),
+    socket: Option(
+      fn(http.Request) -> Result(socket_route.Route, http.Response)
+    )
+  ) {
+    super.new(method, path, action, name, contract)
+    self.stream = stream
+    self.socket = socket
+  }
+
+  named(label: String) -> Route {
+    _TransportRoute(method, path, action, Some(label), contract, stream, socket)
+  }
+
+  documented(description: Contract) -> Route {
+    _TransportRoute(
+      method,
+      path,
+      action,
+      name,
+      Some(description),
+      stream,
+      socket
+    )
+  }
+
+  with_action(next: fn(http.Request) -> http.Response) -> Route {
+    _TransportRoute(method, path, next, name, contract, stream, socket)
+  }
+
+  event_stream() -> Option(fn(http.Request) -> body.Stream) {
+    stream
+  }
+
+  websocket() -> Option(
+    fn(http.Request) -> Result(socket_route.Route, http.Response)
+  ) {
+    socket
+  }
+}
+
+/// Register a streaming GET endpoint for a development tool.
+development_stream(path: String, build: fn() -> body.Stream) -> Route {
+  _DevelopmentStream(path, build)
+}
+
+class _DevelopmentStream is Route {
+  let build: fn() -> body.Stream
+
+  new(path: String, build: fn() -> body.Stream) {
+    super.new(
+      http.Get(),
+      path,
+      fn(_) { http.text(404, "Development stream unavailable") },
+      Some("DevTools.events"),
+      None
+    )
+    self.build = build
+  }
+
+  development_stream(_request: http.Request) -> Option(body.Stream) {
+    Some(build())
+  }
+}
+
+class _UploadRoute is Route {
+  let limit: Option(Int)
+
+  new(
+    method: http.Method,
+    path: String,
+    action: fn(http.Request) -> http.Response,
+    name: Option(String),
+    contract: Option(Contract),
+    limit: Option(Int)
+  ) {
+    super.new(method, path, action, name, contract)
+    self.limit = limit
+  }
+
+  named(label: String) -> Route {
+    _UploadRoute(method, path, action, Some(label), contract, limit)
+  }
+
+  // The body is multipart, so a JSON request schema documents it only.
+  documented(description: Contract) -> Route {
+    _UploadRoute(method, path, action, name, Some(description), limit)
+  }
+
+  limit_body(bytes: Int) -> Route {
+    _UploadRoute(method, path, action, name, contract, Some(bytes))
+  }
+
+  accept_uploads() -> Route {
+    _UploadRoute(method, path, action, name, contract, limit)
+  }
+
+  with_action(next: fn(http.Request) -> http.Response) -> Route {
+    _UploadRoute(method, path, next, name, contract, limit)
+  }
+
+  accepts_uploads() -> Bool {
+    True
+  }
+
+  upload_limit() -> Option(Int) {
+    limit
+  }
+}
+
+enum Environment {
+  Development,
+  Test,
+  Production
+}
+
+/// Middleware may enrich a request, short-circuit it, or decorate the response.
+interface Middleware {
+  call(request: http.Request, next: fn(http.Request) -> http.Response) -> http.Response
+}
+
+/// Share values with every template a request renders, such as the app's
+/// name, the signed-in user or the current path for navigation. A page's own
+/// fields win over shared ones with the same name.
+///
+/// ```pooka
+/// module main
+///
+/// import hotspur as app
+/// import pooka/http
+/// import pooka/json.{JString}
+///
+/// main() {
+///   // Every template can use `app_name` and `path`.
+///   let shared = app.ViewData(fn(request: http.Request) {
+///     [#("app_name", JString("Bookstore")), #("path", JString(request.path))]
+///   })
+///   let routes = [app.get("/", fn(_request) { http.text(200, "Home") })]
+///   let handle = app.handler(app.Application(routes, [shared], [], app.Environment.Test, True))
+///   assert handle(http.default_request()).status == 200
+/// }
+/// ```
+class ViewData(build: fn(http.Request) -> List(#(String, Json))) with Middleware {
+  call(request: http.Request, next: fn(http.Request) -> http.Response) -> http.Response {
+    view.sharing(build(request), fn() { next(request) })
+  }
+}
+
+/// An application: its routes in dispatch order, its middleware in the
+/// order requests enter it, the supervised workers to start beside the
+/// listener, the environment, and whether an unclaimed development root
+/// shows the welcome page.
+class Application(
+  routes: List(Route),
+  middleware: List(Middleware),
+  workers: List(supervisor.Child),
+  environment: Environment,
+  welcome_page: Bool
+) {
+  /// Mark the app as an API so unexpected failures use JSON.
+  as_api() -> Application {
+    _ApiApplication(routes, middleware, workers, environment, welcome_page)
+  }
+
+  html_errors() -> Bool {
+    True
+  }
+}
+
+class _ApiApplication is Application {
+  new(
+    routes: List(Route),
+    middleware: List(Middleware),
+    workers: List(supervisor.Child),
+    environment: Environment,
+    welcome_page: Bool
+  ) {
+    super.new(routes, middleware, workers, environment, welcome_page)
+  }
+
+  html_errors() -> Bool {
+    False
+  }
+}
+
+/// Build a handler for Whiplash, including when an app supplies its own
+/// streaming or WebSocket routes directly to the server.
+handler(application: Application) -> fn(http.Request) -> http.Response {
+  handler_with(application, config.default_limits())
+}
+
+/// `handler` with the limits on how many requests run at once and for how
+/// long. See `hotspur/budget`.
+handler_with(application: Application, limits: config.Limits) -> fn(
+  http.Request
+) -> http.Response {
+  let handle = _pipeline(application, limits)
+  fn(request) { handle(uploads_reader.strip(security.forwarded(request))) }
+}
+
+_pipeline(application: Application, limits: config.Limits) -> fn(
+  http.Request
+) -> http.Response {
+  let page = match application.welcome_page && application.environment == Environment.Development {
+    True -> Some(welcome.response())
+    False -> None
+  }
+  let route = fn(request) {
+    _dispatch(application.routes, application.environment, request, fn() {
+      page
+    })
+  }
+  let handle = fn(request) {
+    diagnostics.handle(
+      request,
+      application.environment == Environment.Development,
+      application.html_errors(),
+      fn() { _through(application.middleware, request, route, 1) }
+    )
+    |> navigation.vary
+  }
+  let guarded = budget.guard(limits, application.html_errors(), handle)
+  let production = application.environment == Environment.Production
+  // Every answer, refusals included, carries the security headers.
+  let handle = fn(request) {
+    security.headers(request, guarded(request), production)
+  }
+  match _live(application) {
+    True -> fn(request) {
+      live_reload.inject(
+        managed.log_request(request, handle)
+      )
+    }
+    False -> handle
+  }
+}
+
+// Development under `hotspur serve`: request logs and browser reloads.
+_live(application: Application) -> Bool {
+  application.environment == Environment.Development && managed.managed()
+}
+
+_through(
+  middleware: List(Middleware),
+  request: http.Request,
+  route: fn(http.Request) -> http.Response,
+  position: Int
+) -> http.Response {
+  match middleware {
+    [] -> route(request)
+    [layer, ..rest] -> diagnostics.middleware(position, fn() {
+      diagnostics.phase("Middleware " + int.to_string(position) + " entered")
+      let response = layer.call(request, fn(request) {
+        _through(rest, request, route, position + 1)
+      })
+      diagnostics.phase("Middleware " + int.to_string(position) + " completed")
+      response
+    })
+  }
+}
+
+/// Start the listener and attach application workers to Whiplash's OTP tree.
+/// A failed worker start shuts down the tree and releases the port.
+start_application(settings: whiplash.Options, application: Application) -> Result(
+  whiplash.Running,
+  String
+) {
+  start_with(
+    settings,
+    application,
+    config.default_limits(),
+    config.default_uploads()
+  )
+}
+
+/// Start with the application-level limits of `limits` too: how many
+/// requests run at once and for how long. The listener limits are in
+/// `settings`; `uploads` applies to routes that `accept_uploads`.
+start_with(
+  settings: whiplash.Options,
+  application: Application,
+  limits: config.Limits,
+  uploads: config.Uploads
+) -> Result(whiplash.Running, String) {
+  managed.watch()
+  let handle = handler_with(application, limits)
+  let served = whiplash.Application(handle, _sockets(application.routes))
+  let served = match application.environment {
+    Environment.Development -> {
+      let reload = _live(application)
+      match reload {
+        True -> live_reload.start()
+        False -> Nil
+      }
+      served.with_streaming(fn(request) {
+        let reload_stream = match reload {
+          True -> live_reload.stream(request)
+          False -> None
+        }
+        match reload_stream {
+          Some(found) -> Some(found)
+          None -> match list.find(application.routes, fn(route) {
+            route.method == request.method && router.matches(
+              route.path,
+              request.path
+            )
+          }) {
+            Some(route) -> match route.development_stream(request) {
+              Some(found) -> Some(found)
+              None -> _event_stream(application.routes, request)
+            }
+            None -> None
+          }
+        }
+      })
+    }
+    _ -> served.with_streaming(fn(request) {
+      _event_stream(application.routes, request)
+    })
+  }
+  let #(settings, served) = _with_uploads(
+    settings,
+    served,
+    application,
+    limits,
+    uploads
+  )?
+  let running = whiplash.start_application(settings, served)?
+  match _start_workers(running.tree, application.workers) {
+    Ok(Nil) -> {
+      managed.announce(running.port)
+      Ok(running)
+    }
+    Error(message) -> {
+      whiplash.stop(running)
+      Error(message)
+    }
+  }
+}
+
+// A WebSocket upgrade for one of the app's socket routes, if it opens.
+_sockets(routes: List(Route)) -> fn(http.Request) -> Option(socket_route.Route) {
+  let sockets = list.filter_map(routes, fn(route) {
+    match route.websocket() {
+      Some(open) -> Some(#(route.path, open))
+      None -> None
+    }
+  })
+  fn(request: http.Request) {
+    match list.find(sockets, fn(found) {
+      router.matches(found.0, request.path)
+    }) {
+      Some(#(_, open)) -> match open(
+        uploads_reader.strip(security.forwarded(request))
+      ) {
+        Ok(conversation) -> Some(conversation)
+        Error(_) -> None
+      }
+      None -> None
+    }
+  }
+}
+
+// The event stream of one of the app's stream routes, for a GET.
+_event_stream(routes: List(Route), request: http.Request) -> Option(body.Stream) {
+  match request.method {
+    http.Get -> match list.find_map(routes, fn(route) {
+      match #(route.event_stream(), router.matches(route.path, request.path)) {
+        #(Some(produce), True) -> Some(produce)
+        _ -> None
+      }
+    }) {
+      Some(produce) -> Some(
+        produce(uploads_reader.strip(security.forwarded(request)))
+      )
+      None -> None
+    }
+    _ -> None
+  }
+}
+
+// Upload routes read their bodies as they arrive. The listener's body limit
+// rises to the largest upload, so every other request with a body is read
+// here too, and still refused beyond `[limits] max_body` as it arrives.
+_with_uploads(
+  settings: whiplash.Options,
+  served: whiplash.Application,
+  application: Application,
+  limits: config.Limits,
+  uploads: config.Uploads
+) -> Result(#(whiplash.Options, whiplash.Application), String) {
+  let routes = list.filter(application.routes, fn(route) {
+    route.accepts_uploads()
+  })
+  match routes {
+    [] -> Ok(#(settings, served))
+    _ -> {
+      let receiver = uploads_reader.receiver(
+        uploads,
+        application.html_errors(),
+        limits.request_timeout,
+        limits.request_timeout + match limits.handler_timeout {
+          0 -> 3600000
+          milliseconds -> milliseconds
+        }
+      )?
+      // Hotspur has just built these requests, manifest included.
+      let pipeline = _pipeline(application, limits)
+      let largest = list.fold(routes, settings.max_body, fn(largest, route) {
+        int.max(largest, _route_upload_limit(route, uploads))
+      })
+      let widened = uploads_reader.widened(settings, largest)
+      let ordinary = settings.max_body
+      let html = application.html_errors()
+      Ok(
+        #(
+          widened,
+          served.with_uploads(fn(request) {
+            match list.find(routes, fn(route) {
+              route.method == request.method && router.matches(
+                route.path,
+                request.path
+              )
+            }) {
+              Some(route) -> {
+                let read = receiver.handler(
+                  _route_upload_limit(route, uploads),
+                  pipeline
+                )
+                let production = application.environment == Environment.Production
+                Some(fn(request, reader) {
+                  let request = security.forwarded(request)
+                  security.headers(request, read(request, reader), production)
+                })
+              }
+              None if largest > ordinary -> Some(fn(request, reader) {
+                uploads_reader.gathered(
+                  request,
+                  reader,
+                  ordinary,
+                  limits,
+                  html,
+                  pipeline
+                )
+              })
+              None -> None
+            }
+          })
+        )
+      )
+    }
+  }
+}
+
+_route_upload_limit(route: Route, uploads: config.Uploads) -> Int {
+  match route.upload_limit() {
+    Some(bytes) -> bytes
+    None -> uploads.max_bytes
+  }
+}
+
+_start_workers(tree: supervisor.Supervisor, workers: List(supervisor.Child)) -> Result(
+  Nil,
+  String
+) {
+  match workers {
+    [] -> Ok(Nil)
+    [child, ..rest] -> {
+      let _ = supervisor.add(tree, child)?
+      _start_workers(tree, rest)
+    }
+  }
+}
+
+/// Register a GET handler at an exact path.
+get(path: String, action: fn(http.Request) -> http.Response) -> Route {
+  Route(http.Get(), path, action, None, None)
+}
+
+/// Register a POST handler for a browser form.
+post(path: String, action: fn(http.Request) -> http.Response) -> Route {
+  Route(http.Post(), path, action, None, None)
+}
+
+/// Decoded parameters captured by a named route.
+class Params(values: List(#(String, String))) {
+  get(name: String) -> Option(String) {
+    match list.find(values, fn(pair) { pair.0 == name }) {
+      Some(#(_, value)) -> Some(value)
+      None -> None
+    }
+  }
+}
+
+/// Register a PATCH handler whose path has parameters, such as
+/// `/books/:id`. The action gets them as `Params`.
+patch_named(path: String, action: fn(http.Request, Params) -> http.Response) -> Route {
+  Route(http.Patch(), path, _named(path, action), None, None)
+}
+
+/// Register a DELETE handler whose path has parameters.
+delete_named(path: String, action: fn(http.Request, Params) -> http.Response) -> Route {
+  Route(http.Delete(), path, _named(path, action), None, None)
+}
+
+/// Register a GET handler whose path has parameters.
+get_named(path: String, action: fn(http.Request, Params) -> http.Response) -> Route {
+  get(path, _named(path, action))
+}
+
+/// Register a POST handler whose path has parameters.
+post_named(path: String, action: fn(http.Request, Params) -> http.Response) -> Route {
+  post(path, _named(path, action))
+}
+
+/// Register a POST route that takes files as `multipart/form-data`,
+/// streamed to disk as they arrive. See `hotspur/upload`.
+///
+/// ```pooka
+/// module main
+///
+/// import hotspur as app
+/// import pooka/http
+///
+/// main() {
+///   // Files arrive on disk as they are sent, up to 20 MB.
+///   let photos = app.upload("/photos", fn(_request) { http.redirect("/photos") })
+///     .limit_body(20971520)
+///   assert photos.accepts_uploads()
+/// }
+/// ```
+upload(path: String, action: fn(http.Request) -> http.Response) -> Route {
+  post(path, action).accept_uploads()
+}
+
+/// `upload` with the path's named segments, such as `/books/:id/cover`.
+upload_named(path: String, action: fn(http.Request, Params) -> http.Response) -> Route {
+  post(path, _named(path, action)).accept_uploads()
+}
+
+/// A GET route answered with a server-sent event stream, in every
+/// environment. The producer runs in its own process for as long as the
+/// browser listens. See `hotspur/channel` for topics.
+///
+/// Stream routes are served before middleware runs: check sessions or
+/// tokens in the producer itself.
+event_stream(path: String, produce: fn(http.Request) -> body.Stream) -> Route {
+  _TransportRoute(
+    http.Get(),
+    path,
+    fn(_) { http.text(406, "This address answers with an event stream.") },
+    None,
+    None,
+    Some(produce),
+    None
+  )
+}
+
+/// A GET route that upgrades to a WebSocket. `open` checks the request and
+/// returns the conversation, or the response to refuse with. Whiplash
+/// answers a refused upgrade with 426; a request that is not an upgrade
+/// gets `open`'s refusal, or 426 when `open` would accept it.
+///
+/// Socket routes are served before middleware runs: check sessions or
+/// tokens in `open` itself.
+websocket(
+  path: String,
+  open: fn(http.Request) -> Result(socket_route.Route, http.Response)
+) -> Route {
+  _TransportRoute(
+    http.Get(),
+    path,
+    fn(request) {
+      match open(request) {
+        Error(refusal) -> refusal
+        Ok(_) -> http.text(426, "Connect with a WebSocket.").with_header(
+          "upgrade",
+          "websocket"
+        )
+      }
+    },
+    None,
+    None,
+    None,
+    Some(open)
+  )
+}
+
+/// A conventional action supplied by a resource controller.
+class ResourceAction(
+  name: String,
+  member: Bool,
+  suffix: String,
+  register: fn(String) -> Route
+)
+
+/// Register just the actions declared by the controller. Collection paths
+/// come before parameterized member paths so a key cannot shadow /new.
+resource(base: String, key: String, name: String, actions: List(ResourceAction)) -> List(
+  Route
+) {
+  let member_path = base + "/:" + key
+  let ordered = list.concat(
+    list.filter(actions, fn(action) { !action.member }),
+    list.filter(actions, fn(action) { action.member })
+  )
+  list.map(ordered, fn(action) {
+    let path = match action.member {
+      True -> member_path
+      False -> base
+    }
+    action.register(path + action.suffix).named(name + "." + action.name)
+  })
+}
+
+/// The resource action that lists records: `GET /base`.
+index(action: fn(http.Request) -> http.Response) -> ResourceAction {
+  ResourceAction("index", False, "", fn(path) { get(path, action) })
+}
+
+/// The resource action that shows the form for a new record:
+/// `GET /base/new`.
+new_form(action: fn(http.Request) -> http.Response) -> ResourceAction {
+  ResourceAction("new_form", False, "/new", fn(path) { get(path, action) })
+}
+
+/// The resource action that creates a record: `POST /base`.
+create(action: fn(http.Request) -> http.Response) -> ResourceAction {
+  ResourceAction("create", False, "", fn(path) { post(path, action) })
+}
+
+/// The resource action that shows one record: `GET /base/:key`.
+show(action: fn(http.Request, Params) -> http.Response) -> ResourceAction {
+  ResourceAction("show", True, "", fn(path) { get_named(path, action) })
+}
+
+/// The resource action that shows the edit form: `GET /base/:key/edit`.
+edit(action: fn(http.Request, Params) -> http.Response) -> ResourceAction {
+  ResourceAction("edit", True, "/edit", fn(path) { get_named(path, action) })
+}
+
+/// The resource action that updates a record: `PATCH /base/:key`.
+update(action: fn(http.Request, Params) -> http.Response) -> ResourceAction {
+  ResourceAction("update", True, "", fn(path) { patch_named(path, action) })
+}
+
+/// The resource action that deletes a record: `DELETE /base/:key`.
+destroy(action: fn(http.Request, Params) -> http.Response) -> ResourceAction {
+  ResourceAction("destroy", True, "", fn(path) { delete_named(path, action) })
+}
+
+/// The resource action that updates a record from a browser form, which
+/// can only POST: `POST /base/:key`.
+update_form(action: fn(http.Request, Params) -> http.Response) -> ResourceAction {
+  ResourceAction("update", True, "", fn(path) { post_named(path, action) })
+}
+
+/// The resource action that deletes a record from a browser form:
+/// `POST /base/:key/delete`.
+destroy_form(action: fn(http.Request, Params) -> http.Response) -> ResourceAction {
+  ResourceAction("destroy", True, "/delete", fn(path) {
+    post_named(path, action)
+  })
+}
+
+/// Add a named GET action under the collection, such as /books/search.
+collection_get(name: String, action: fn(http.Request) -> http.Response) -> ResourceAction {
+  ResourceAction(name, False, "/" + name, fn(path) { get(path, action) })
+}
+
+/// Add a named GET action under a member, such as /books/:isbn/preview.
+member_get(name: String, action: fn(http.Request, Params) -> http.Response) -> ResourceAction {
+  ResourceAction(name, True, "/" + name, fn(path) { get_named(path, action) })
+}
+
+/// Build a path using the registered name and encoded parameter values.
+url_for(routes: List(Route), name: String, parameters: Params) -> Result(
+  String,
+  String
+) {
+  match list.find(routes, fn(route) { route.name == Some(name) }) {
+    Some(route) -> router.fill(route.path, parameters.get)
+    None -> Error("Unknown route: " + name)
+  }
+}
+
+_named(path: String, action: fn(http.Request, Params) -> http.Response) -> fn(
+  http.Request
+) -> http.Response {
+  fn(request: http.Request) {
+    match router.captures(path, request.path) {
+      Ok(values) -> action(request, Params(values))
+      Error(Nil) -> _refuse(
+        400,
+        "A path parameter is not valid percent-encoding."
+      )
+    }
+  }
+}
+
+/// Serve the declared routes on Whiplash.
+start(settings: whiplash.Options, routes: List(Route), environment: Environment) {
+  start_application(settings, Application(routes, [], [], environment, True))
+}
+
+/// Serve API routes without the HTML development fallback.
+start_api(settings: whiplash.Options, routes: List(Route)) {
+  start_application(
+    settings,
+    Application(routes, [], [], Environment.Development, False).as_api()
+  )
+}
+
+/// Dispatch in declaration order. The development welcome page is a fallback.
+dispatch(
+  routes: List(Route),
+  environment: Environment,
+  request: http.Request
+) -> http.Response {
+  diagnostics.handle(
+    request,
+    environment == Environment.Development,
+    True,
+    fn() {
+      _dispatch(routes, environment, request, fn() {
+        match environment {
+          Environment.Development -> Some(welcome.response())
+          _ -> None
+        }
+      })
+    }
+  )
+}
+
+_dispatch(
+  routes: List(Route),
+  environment: Environment,
+  request: http.Request,
+  fallback: fn() -> Option(http.Response)
+) -> http.Response {
+  let selected = list.find(routes, fn(route) {
+    route.method == request.method && router.matches(route.path, request.path)
+  })
+  match selected {
+    Some(route) -> {
+      let label = match route.name {
+        Some(name) -> name
+        None -> route.path
+      }
+      diagnostics.action(label)
+      diagnostics.route(route.path)
+      diagnostics.phase("Route matched")
+      let response = diagnostics.controller(fn() { route.action(request) })
+      diagnostics.phase("Action returned")
+      response
+    }
+    None -> {
+      let default = match #(request.method, request.path) {
+        #(http.Get, "/") -> fallback()
+        #(http.Get, "/__hotspur/hotspur.js") -> navigation.response()
+        _ -> assets.response(request)
+      }
+      match default {
+        Some(response) -> response
+        None -> _unmatched(routes, environment, request)
+      }
+    }
+  }
+}
+
+_unmatched(routes: List(Route), environment: Environment, request: http.Request) -> http.Response {
+  let methods = routes
+  |> list.filter(fn(route) { router.matches(route.path, request.path) })
+  |> list.map(fn(route) { http.method_to_string(route.method) })
+  |> list.unique()
+  let method = http.method_to_string(request.method)
+  let #(status, detail) = match methods {
+    [] -> #(404, "No route matches " + method + " " + request.path + ".")
+    _ -> #(405, "This path does not accept " + method + ".")
+  }
+  let response = match environment {
+    Environment.Development -> {
+      let suggestions = match methods {
+        [] -> _suggest_routes(routes, request)
+        _ -> []
+      }
+      diagnostics.route_failure(status, detail, methods, suggestions)
+    }
+    Environment.Production if diagnostics.wants_json() -> hiccup.bare(status)
+    _ -> _refuse(status, detail)
+  }
+  match methods {
+    [] -> response
+    _ -> response.with_header("allow", string.join(methods, ", "))
+  }
+}
+
+_suggest_routes(routes: List(Route), request: http.Request) -> List(String) {
+  routes
+  |> list.filter(fn(route) {
+    route.method == request.method && router.near(route.path, request.path)
+  })
+  |> list.map(fn(route) {
+    http.method_to_string(route.method) + " " + route.path
+  })
+  |> list.unique()
+  |> list.take(5)
+}
+
+_refuse(status: Int, detail: String) -> http.Response {
+  match diagnostics.wants_json() {
+    True -> hiccup.respond(status, detail)
+    False -> view.error_page(status)
+  }
+}

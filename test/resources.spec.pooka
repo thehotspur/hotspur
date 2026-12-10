@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module resources_test
+
+import hotspur as app
+import pooka/http
+import pooka/list
+
+test "a resource registers only its supplied actions and resolves collection paths first" {
+  let routes = app.resource("/books", "isbn", "Books", [
+    app.show(fn(_, params) {
+      match params.get("isbn") {
+        Some(isbn) -> http.text(200, isbn)
+        None -> http.text(404, "Missing ISBN")
+      }
+    }),
+    app.new_form(fn(_) { http.text(200, "New book") })
+  ])
+  assert list.map(routes, fn(route) { route.name }) ==
+  [Some("Books.new_form"), Some("Books.show")]
+  let request = http.default_request()
+  let form = app.dispatch(
+    routes,
+    app.Environment.Test,
+    request.with_path("/books/new")
+  )
+  let book = app.dispatch(
+    routes,
+    app.Environment.Test,
+    request.with_path("/books/123")
+  )
+  assert form.text() == Ok("New book")
+  assert book.text() == Ok("123")
+}
+
+test "named URLs encode parameters and reject missing or unusable keys" {
+  let routes = app.resource("/books", "isbn", "Books", [
+    app.show(fn(_, _) { http.text(200, "Book") }),
+    app.member_get("preview", fn(_, _) { http.text(200, "Preview") })
+  ])
+  assert app.url_for(routes, "Books.show", app.Params([#("isbn", "part/1")])) ==
+  Ok("/books/part%2F1")
+  assert app.url_for(routes, "Books.preview", app.Params([#("isbn", "123")])) ==
+  Ok("/books/123/preview")
+  let assert Error(_) = app.url_for(routes, "Books.show", app.Params([]))
+  let assert Error(_) = app.url_for(
+    routes,
+    "Books.show",
+    app.Params([#("isbn", "..")])
+  )
+  let assert Error(_) = app.url_for(routes, "Books.index", app.Params([]))
+}

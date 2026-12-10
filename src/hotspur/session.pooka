@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Browser sessions, in a signed cookie or on the server.
+////
+//// Build a `Sessions` once, when the app starts, and install its
+//// middleware. Controllers then read and write with `get`, `put`,
+//// `delete`, `clear` and `rotate`:
+////
+//// ```pooka
+//// module main
+////
+//// import hotspur as server
+//// import hotspur/session
+//// import pooka/http
+////
+//// main() {
+////   let keys = ["a secret of at least thirty-two bytes"]
+////   let store = session.memory_store()
+////   let assert Ok(sessions) = session.server(session.local(), keys, store)
+////   let routes = [
+////     server.get("/", fn(_request) {
+////       let assert Ok(Nil) = session.put("visited", "yes")
+////       http.text(200, "Welcome")
+////     }),
+////   ]
+////   let handle = server.handler(
+////     server.Application(routes, [sessions.middleware()], [], server.Environment.Test, True)
+////   )
+////   assert handle(http.default_request()).header("set-cookie") != None
+//// }
+//// ```
+////
+//// Two kinds of storage:
+////
+//// - `signed(settings, keys)` keeps the values in the cookie itself. They
+////   are signed, not encrypted, so the browser can read them; keep them
+////   small and not secret. A signed cookie cannot be withdrawn before it
+////   expires.
+//// - `server(settings, keys, store)` keeps them in a `cookiejar.Store`.
+////   The cookie holds only a signed, random 256-bit session ID. Use this
+////   for sign-in: `rotate()` gives the session a new ID (do it on sign-in
+////   and whenever privileges change), `clear()` deletes it on sign-out, and
+////   `revoke(user)` ends every session of a user at once, such as after a
+////   password change.
+////
+//// Cookies are signed with the first key and accepted with any. List the
+//// old key after the new one while rotating keys: `keys_from_env` reads
+//// `SECRET_KEY_BASE` and then `SECRET_KEY_BASE_PREVIOUS`. Production
+//// refuses to start without a key. A session ends after `max_age_seconds`
+//// without a request, and on the server after `lifetime` at most.
+////
+//// Cookiejar does the signing, the storage and the rotation. This module
+//// keeps each request's session for the controllers, and announces ended
+//// server-side sessions on a channel topic, so live views can sign out.
+////
+//// Channels and live views run before middleware: read the session there
+//// with `sessions.read(request)` or `sessions.get(request, name)`.
+
+module session
+
+import cookiejar
+import cookiejar/sqlite as cookiejar_sqlite
+import hotspur as app
+import hotspur/channel
+import hotspur/config
+import hotspur/context
+import pooka/cleanup
+import pooka/http
+import pooka/list
+import sqliter
+
+/// For deployments: a `__Host-` cookie, sent over HTTPS only, lasting an
+/// hour between requests.
+defaults() -> cookiejar.Settings {
+  cookiejar.Settings("__Host-hotspur_session", 3600, True)
+}
+
+/// For local development over plain HTTP.
+local() -> cookiejar.Settings {
+  cookiejar.Settings("hotspur_session", 3600, False)
+}
+
+// --- reading and writing, inside the middleware -----------------------------
+
+/// A value of this request's session.
+get(name: String) -> Option(String) {
+  match _current() {
+    Some(found) -> cookiejar.get(found, name)
+    None -> None
+  }
+}
+
+/// Set a value; it is saved when the response goes out.
+put(name: String, value: String) -> Result(Nil, String) {
+  match _current() {
+    Some(found) -> {
+      let changed = cookiejar.put(found, name, value)?
+      _store(changed)
+      Ok(Nil)
+    }
+    None -> Error("No session middleware is installed")
+  }
+}
+
+/// Remove a value.
+delete(name: String) -> Nil {
+  match _current() {
+    Some(found) -> _store(cookiejar.delete(found, name))
+    None -> Nil
+  }
+}
+
+/// End the session: its values are dropped, the cookie expires and a
+/// server-side session is deleted. Use it on sign-out.
+clear() -> Nil {
+  match _current() {
+    Some(found) -> _store(cookiejar.clear(found))
+    None -> Nil
+  }
+}
+
+/// Give the session a new ID, keeping its values, and delete the old one.
+/// Call it on sign-in and whenever privileges change. A signed-cookie
+/// session has no ID; it is signed again instead.
+rotate() -> Result(Nil, String) {
+  match _current() {
+    Some(found) -> {
+      _store(cookiejar.rotate(found))
+      Ok(Nil)
+    }
+    None -> Error("No session middleware is installed")
+  }
+}
+
+// --- keys and stores ----------------------------------------------------------
+
+/// The app's signing keys, as `config.secret_keys` reads them.
+keys_from_env() -> Result(List(String), String) {
+  config.secret_keys()
+}
+
+/// Sessions in memory: fast, and gone when the server stops.
+memory_store() -> cookiejar.Store {
+  cookiejar.memory_store()
+}
+
+/// Sessions in a SQLite table, created if missing. They survive restarts
+/// and are shared by every process using the file.
+sqlite_store(db: sqliter.Session) -> Result(cookiejar.Store, String) {
+  cookiejar_sqlite.store(db)
+}
+
+// --- the handle -------------------------------------------------------------
+
+/// Sessions as an app configures them.
+class Sessions(jar: cookiejar.Jar) {
+  /// The middleware that loads and saves sessions around each request.
+  middleware() -> app.Middleware {
+    _Layer(jar)
+  }
+
+  /// Name the session field that holds the signed-in user, `user_id` by
+  /// default. `revoke` finds sessions by it.
+  with_user_key(name: String) -> Sessions {
+    Sessions(cookiejar.with_user_key(jar, name))
+  }
+
+  /// End server-side sessions this many seconds after they began, however
+  /// active. Seven days by default.
+  with_lifetime(seconds: Int) -> Sessions {
+    Sessions(cookiejar.with_lifetime(jar, seconds))
+  }
+
+  /// A request's session values, outside the middleware: for channels and
+  /// live views. Nothing is saved.
+  read(request: http.Request) -> List(#(String, String)) {
+    cookiejar.read(jar, request)
+  }
+
+  /// One value of a request's session, outside the middleware.
+  get(request: http.Request, name: String) -> Option(String) {
+    list.key_find(read(request), name)
+  }
+
+  /// End every server-side session of `user` now, and return how many
+  /// ended. Signed-cookie sessions cannot be revoked.
+  revoke(user: String) -> Int {
+    cookiejar.revoke(jar, user)
+  }
+
+  /// Whether the session a request carried is still alive, for live
+  /// views and sockets that outlive the request. A request with no session
+  /// cookie passes; a live server-side session is kept from idling out.
+  keep_alive(request: http.Request) -> Bool {
+    cookiejar.keep_alive(jar, request)
+  }
+
+  /// The channel topic on which this request's server-side session says
+  /// `ended` when it is cleared, rotated or revoked.
+  topic(request: http.Request) -> Option(String) {
+    match cookiejar.reference_of(jar, request) {
+      Some(reference) -> Some(_topic(reference))
+      None -> None
+    }
+  }
+}
+
+/// Sessions whose values travel in a signed cookie.
+signed(settings: cookiejar.Settings, keys: List(String)) -> Result(
+  Sessions,
+  String
+) {
+  let jar = cookiejar.signed(settings, keys)?
+  Ok(Sessions(_announcing(jar)))
+}
+
+/// Sessions kept in `store`, with only a signed ID in the cookie.
+server(
+  settings: cookiejar.Settings,
+  keys: List(String),
+  store: cookiejar.Store
+) -> Result(Sessions, String) {
+  let jar = cookiejar.server(settings, keys, store)?
+  Ok(Sessions(_announcing(jar)))
+}
+
+/// Signed-cookie sessions with one secret.
+middleware(settings: cookiejar.Settings, secret: String) -> Result(
+  app.Middleware,
+  String
+) {
+  let sessions = signed(settings, [secret])?
+  Ok(sessions.middleware())
+}
+
+/// Signed-cookie sessions with the secret in `variable`.
+from_env(settings: cookiejar.Settings, variable: String) -> Result(
+  app.Middleware,
+  String
+) {
+  match config.env(variable) {
+    Some(secret) -> middleware(settings, secret)
+    None -> Error(
+      "Set " + variable + " to configure Hotspur sessions, in the environment or, in development, .env"
+    )
+  }
+}
+
+// --- the middleware ---------------------------------------------------------
+
+class _Layer(jar: cookiejar.Jar) with app.Middleware {
+  call(request: http.Request, next: fn(http.Request) -> http.Response) -> http.Response {
+    let visit = cookiejar.open(jar, request)
+    let previous: Option(cookiejar.Session) = context.put(
+      "session",
+      visit.session
+    )
+    let #(response, final) = cleanup.always(
+      fn() {
+        let response = next(request)
+        let final = match _current() {
+          Some(found) -> found
+          None -> visit.session
+        }
+        #(response, final)
+      },
+      fn() { context.restore("session", previous) }
+    )
+    cookiejar.close(jar, visit, final, response)
+  }
+}
+
+// The topic is named by a digest of the session ID, so publishing it never
+// shows the ID itself.
+_topic(reference: String) -> String {
+  "hotspur:session:" + reference
+}
+
+_announcing(jar: cookiejar.Jar) -> cookiejar.Jar {
+  cookiejar.with_on_end(jar, fn(reference) {
+    let _ = channel.publish(_topic(reference), "ended", "")
+    Nil
+  })
+}
+
+_current() -> Option(cookiejar.Session) {
+  context.get("session")
+}
+
+_store(found: cookiejar.Session) -> Nil {
+  let _ = context.put("session", found)
+  Nil
+}

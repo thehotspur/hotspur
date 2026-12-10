@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module telemetry_test
+
+import hotspur
+import hotspur/diagnostics
+import hotspur/telemetry
+import pooka/http
+import pooka/httpc
+import pooka/int
+import pooka/list
+import pooka/otp
+import pooka/string
+import norman
+import norman/sqlite
+import sqliter
+import sqliter/error as sqliter_error
+import tattle
+import whiplash
+
+test "request middleware delivers typed start and stop events" {
+  let events = otp.new_subject()
+  let bus = tattle.new().attach("test", ["http", "request"], fn(event) {
+    otp.send(events, event)
+  })
+  let routes = [hotspur.get("/", fn(_) { http.text(200, "OK") })]
+  let application = hotspur.Application(
+    routes,
+    [telemetry.Requests(bus)],
+    [],
+    hotspur.Environment.Test,
+    False
+  )
+  let assert Ok(server) = hotspur.start_application(
+    whiplash.options(0),
+    application
+  )
+  let response = httpc.get(
+    "http://127.0.0.1:" + int.to_string(server.port) + "/"
+  )
+  whiplash.stop(server)
+
+  let assert Ok(response) = response
+  let assert Some(start) = otp.receive(events, 1000)
+  let assert Some(stop) = otp.receive(events, 1000)
+  assert response.status == 200
+  assert start.phase == tattle.Phase.Start
+  assert stop.phase == tattle.Phase.Stop
+  assert stop.metadata.method == "GET"
+  assert stop.duration_us != None
+}
+
+class Entry(id: Int)
+
+test "SQL operation events reach Tattle with timing but without parameters" {
+  let events = otp.new_subject()
+  let bus = tattle.new().attach(
+    "database test",
+    ["norman", "query"],
+    fn(event) {
+      otp.send(events, event)
+    }
+  )
+  let assert Ok(db) = sqliter.open(sqliter.Memory(), sqliter.defaults())
+  let key = norman.integer_key("id", fn(entry: Entry) { entry.id })
+  let schema = norman.schema("entries", key, [], fn(row) {
+    let id = key.column.read(row)?
+    Ok(Entry(id))
+  })
+  let entries = sqlite.table(db, schema).observed(telemetry.database(bus))
+  let assert Error(_) = entries.all()
+  let assert Some(start) = otp.receive(events, 1000)
+  let assert Some(failed) = otp.receive(events, 1000)
+  assert start.metadata.stage == norman.EventStage.Start
+  assert failed.metadata.stage == norman.EventStage.Failed
+  assert failed.metadata.operation == "select"
+  assert failed.metadata.table == "entries"
+  assert failed.metadata.elapsed_ms >= 0
+  let assert Ok(_) = sqliter.execute_script(
+    db,
+    "CREATE TABLE entries (id INTEGER PRIMARY KEY);"
+  )
+  assert entries.query().count() == Ok(0)
+  let assert Some(_) = otp.receive(events, 1000)
+  let assert Some(stopped) = otp.receive(events, 1000)
+  assert stopped.metadata.stage == norman.EventStage.Stop
+  assert stopped.metadata.operation == "count"
+  assert sqliter.close(db) == Ok(Nil)
+}
+
+test "transaction timing reaches Tattle on the transaction topic" {
+  let events = otp.new_subject()
+  let bus = tattle.new().attach(
+    "transactions",
+    ["norman", "transaction"],
+    fn(event) {
+      otp.send(events, event)
+    }
+  )
+  let assert Ok(db) = sqliter.open(sqliter.Memory(), sqliter.defaults())
+  let observed = telemetry.database(bus)
+  let assert Ok(Nil) = sqlite.observed_transaction(db, observed, fn(_) {
+    Ok(Nil)
+  })
+  let assert Error(_) = sqlite.observed_transaction(db, observed, fn(_) {
+    Error("cancel")
+  })
+  let assert Some(start) = otp.receive(events, 1000)
+  let assert Some(committed) = otp.receive(events, 1000)
+  let assert Some(_) = otp.receive(events, 1000)
+  let assert Some(failed) = otp.receive(events, 1000)
+  assert start.metadata.stage == norman.EventStage.Start
+  assert committed.metadata.stage == norman.EventStage.Stop
+  assert failed.metadata.stage == norman.EventStage.Failed
+  assert failed.metadata.elapsed_ms >= 0
+  assert sqliter.close(db) == Ok(Nil)
+}
+
+class Note(id: Int, text: String)
+
+_notes(db: sqliter.Session) -> norman.Repository(
+  Note,
+  Int,
+  sqliter_error.Error
+) {
+  let id = norman.integer_key("id", fn(note: Note) { note.id })
+  let text = norman.text_column("text", fn(note: Note) { note.text })
+  sqlite.table(db, norman.schema("notes", id, [text.field()], fn(row) {
+    let id = id.column.read(row)?
+    let text = text.read(row)?
+    Ok(Note(id, text))
+  })).observed(telemetry.request_queries())
+}
+
+test "a request's queries are counted, timed and named on its timeline" {
+  let assert Ok(db) = sqliter.open(sqliter.Memory(), sqliter.defaults())
+  let assert Ok(_) = sqliter.execute_script(
+    db,
+    "CREATE TABLE notes (id INTEGER PRIMARY KEY, text TEXT NOT NULL);"
+  )
+  let timeline = otp.new_subject()
+  let routes = [
+    hotspur.get("/notes", fn(_) {
+      diagnostics.after_response(fn(_, steps, _) {
+        otp.send(timeline, list.map(steps, fn(step) { step.0 }))
+      })
+      let notes = _notes(db)
+      let assert Ok(_) = notes.upsert(Note(1, "secret value"))
+      let assert Ok(_) = notes.all()
+      http.text(200, "ok")
+    }),
+    hotspur.get("/quiet", fn(_) { http.text(200, "ok") })
+  ]
+  let development = hotspur.handler(
+    hotspur.Application(routes, [], [], hotspur.Environment.Development, False)
+  )
+  let response = development(http.default_request().with_path("/notes"))
+  let assert Some(timing) = response.header("server-timing")
+  assert string.starts_with(timing, "db;desc=\"2 queries\";dur=")
+  let assert Some(steps) = otp.receive(timeline, 1000)
+  assert list.contains(steps, "Query notes.upsert")
+  assert list.contains(steps, "Query notes.select")
+  assert !list.any(steps, fn(step) { string.contains(step, "secret") })
+  // No queries, no header; and never outside development.
+  assert development(http.default_request().with_path("/quiet")).header(
+    "server-timing"
+  ) == None
+  let production = hotspur.handler(
+    hotspur.Application(routes, [], [], hotspur.Environment.Production, False)
+  )
+  let quiet = production(http.default_request().with_path("/notes"))
+  assert quiet.status == 200
+  assert quiet.header("server-timing") == None
+  // Outside a request nothing is recorded and nothing fails.
+  let assert Ok(_) = _notes(db).all()
+}

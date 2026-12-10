@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Runtime HTML handlers shared by generated SQLite scaffolds.
+
+module crud
+
+import hotspur/diagnostics
+import hotspur/development
+import hotspur/form
+import hotspur/view
+import pooka/file
+import pooka/http
+import pooka/json.{JArray, JObject, JString, Json}
+import pooka/int
+import pooka/list
+import pooka/string
+import norman
+import norman/sqlite
+import sqliter
+import sqliter/error
+import sqliter/row
+import sqliter/value
+
+/// A record of the starter CRUD store: its ID and title.
+class Record(id: Int, title: String)
+
+/// Quote the table identifier; values travel through bound parameters.
+class Store(table: String, base: String, label: String, views: String) {
+  all(db: sqliter.Session) -> Result(List(Record), error.Error) {
+    _model(db, table).all()
+  }
+
+  find(db: sqliter.Session, id: Int) -> Result(Option(Record), error.Error) {
+    _model(db, table).find(id)
+  }
+
+  insert(db: sqliter.Session, title: String) -> Result(Nil, error.Error) {
+    let _ = create_record(db, title)?
+    Ok(Nil)
+  }
+
+  create_record(db: sqliter.Session, title: String) -> Result(
+    Record,
+    error.Error
+  ) {
+    sqlite.insert_returning(
+      db,
+      "INSERT INTO " + _identifier(table) + " (title) VALUES (?) RETURNING id, title",
+      value.Positional([value.Text(title)]),
+      _decode
+    )
+  }
+
+  update(db: sqliter.Session, id: Int, title: String) -> Result(
+    Nil,
+    error.Error
+  ) {
+    _model(db, table).update(Record(id, title))
+  }
+
+  delete(db: sqliter.Session, id: Int) -> Result(Nil, error.Error) {
+    _model(db, table).delete(id)
+  }
+
+  index(_request: http.Request) -> http.Response {
+    database(fn(db) {
+      let records = all(db)?
+      let items = list.map(records, fn(record: Record) {
+        JObject([
+          #("href", JString(base + "/" + int.to_string(record.id))),
+          #("title", JString(record.title))
+        ])
+      })
+      Ok(render(views, "index", 200, [
+        #("heading", JString(label)),
+        #("new_path", JString(base + "/new")),
+        #("records", JArray(items))
+      ]))
+    })
+  }
+
+  stylesheet(_request: http.Request) -> http.Response {
+    match file.read("assets/css/" + table + ".css") {
+      Ok(css) -> http.text(200, css).with_header(
+        "content-type",
+        "text/css; charset=utf-8"
+      )
+      Error(_) -> http.text(404, "Stylesheet not found")
+    }
+  }
+
+  new_form(request: http.Request) -> http.Response {
+    _form(request, views, 200, "New " + label, base, "", "")
+  }
+
+  create(request: http.Request) -> http.Response {
+    form.submit(request, fn(fields) {
+      match form.validate(fields, _title) {
+        Ok(title) -> database(fn(db) {
+          insert(db, title)?
+          Ok(http.redirect(base))
+        })
+        Error(invalid) -> _form(
+          request,
+          views,
+          422,
+          "New " + label,
+          base,
+          invalid.fields.get("title"),
+          "Enter a title"
+        )
+      }
+    })
+  }
+
+  show(request: http.Request) -> http.Response {
+    _member(find, request, fn(_db, record) {
+      let location = base + "/" + int.to_string(record.id)
+      let token = form.token(request)
+      let page = render(views, "show", 200, [
+        #("heading", JString(record.title)),
+        #("edit_path", JString(location + "/edit")),
+        #("delete_path", JString(location + "/delete")),
+        #("back_path", JString(base)),
+        #("csrf", JString(token))
+      ])
+      Ok(form.protect(request, page, token))
+    })
+  }
+
+  edit(request: http.Request) -> http.Response {
+    _member(find, request, fn(_db, record) {
+      Ok(
+        _form(
+          request,
+          views,
+          200,
+          "Edit " + label,
+          base + "/" + int.to_string(record.id),
+          record.title,
+          ""
+        )
+      )
+    })
+  }
+
+  save(request: http.Request) -> http.Response {
+    form.submit(request, fn(fields) {
+      _member(find, request, fn(db, record) {
+        let location = base + "/" + int.to_string(record.id)
+        match form.validate(fields, _title) {
+          Ok(title) -> {
+            update(db, record.id, title)?
+            Ok(http.redirect(location))
+          }
+          Error(invalid) -> Ok(
+            _form(
+              request,
+              views,
+              422,
+              "Edit " + label,
+              location,
+              invalid.fields.get("title"),
+              "Enter a title"
+            )
+          )
+        }
+      })
+    })
+  }
+
+  remove(request: http.Request) -> http.Response {
+    form.submit(request, fn(_) {
+      _member(find, request, fn(db, record) {
+        delete(db, record.id)?
+        Ok(http.redirect(base))
+      })
+    })
+  }
+}
+
+/// Use a typed Norman model behind the scaffold's HTML or JSON actions.
+model_store(
+  table: String,
+  base: String,
+  label: String,
+  views: String,
+  model: fn(sqliter.Session) -> norman.Model(a, Int, error.Error),
+  to_record: fn(a) -> Record,
+  from_record: fn(Record) -> a
+) -> Store {
+  _ModelStore(table, base, label, views, model, to_record, from_record)
+}
+
+class _ModelStore(a) is Store {
+  let model: fn(sqliter.Session) -> norman.Model(a, Int, error.Error)
+  let to_record: fn(a) -> Record
+  let from_record: fn(Record) -> a
+
+  new(
+    table: String,
+    base: String,
+    label: String,
+    views: String,
+    model: fn(sqliter.Session) -> norman.Model(a, Int, error.Error),
+    to_record: fn(a) -> Record,
+    from_record: fn(Record) -> a
+  ) {
+    super.new(table, base, label, views)
+    self.model = model
+    self.to_record = to_record
+    self.from_record = from_record
+  }
+
+  all(db: sqliter.Session) -> Result(List(Record), error.Error) {
+    let rows = model(db).all()?
+    Ok(list.map(rows, to_record))
+  }
+
+  find(db: sqliter.Session, id: Int) -> Result(Option(Record), error.Error) {
+    match model(db).find(id)? {
+      Some(found) -> Ok(Some(to_record(found)))
+      None -> Ok(None)
+    }
+  }
+
+  insert(db: sqliter.Session, title: String) -> Result(Nil, error.Error) {
+    let _ = create_record(db, title)?
+    Ok(Nil)
+  }
+
+  create_record(db: sqliter.Session, title: String) -> Result(
+    Record,
+    error.Error
+  ) {
+    let created = model(db).create(from_record(Record(0, title)))?
+    Ok(to_record(created))
+  }
+
+  update(db: sqliter.Session, id: Int, title: String) -> Result(
+    Nil,
+    error.Error
+  ) {
+    model(db).update(from_record(Record(id, title)))
+  }
+
+  delete(db: sqliter.Session, id: Int) -> Result(Nil, error.Error) {
+    model(db).delete(id)
+  }
+}
+
+_model(db: sqliter.Session, table: String) -> norman.Model(
+  Record,
+  Int,
+  error.Error
+) {
+  sqlite.model(
+    db,
+    table,
+    sqlite.Key(
+      "id",
+      fn(record: Record) { record.id },
+      fn(id: Int) { value.Integer(id) }
+    ).generated(),
+    [sqlite.text("title", fn(record: Record) { record.title })],
+    [sqlite.Sort("id", False)],
+    _decode
+  )
+}
+
+_identifier(value: String) -> String {
+  "\"" + string.replace(value, "\"", "\"\"") + "\""
+}
+
+_decode(record: row.Row) -> Result(Record, error.Error) {
+  let id = row.integer(record, 0)?
+  let title = row.text(record, 1)?
+  Ok(Record(id, title))
+}
+
+/// Run `work` on the current environment's database and return its
+/// response. Configuration and database failures become error pages.
+database(work: fn(sqliter.Connection) -> Result(http.Response, error.Error)) -> http.Response {
+  match development.current() {
+    Error(_) -> diagnostics.configuration()
+    Ok(settings) -> match sqliter.with_connection(
+      sqliter.File(settings.database),
+      sqliter.defaults(),
+      work
+    ) {
+      Ok(response) -> response
+      Error(scope) -> match #(scope.callback, scope.database, scope.cleanup) {
+        #(Some(failure), _, _) | #(_, Some(failure), _) | #(_, _, Some(failure)) ->
+        diagnostics.database(failure)
+        _ -> diagnostics.configuration()
+      }
+    }
+  }
+}
+
+_member(
+  find_record: fn(sqliter.Session, Int) -> Result(Option(Record), error.Error),
+  request: http.Request,
+  action: fn(sqliter.Connection, Record) -> Result(http.Response, error.Error)
+) -> http.Response {
+  match request.segments() {
+    [_, id, ..] -> match int.parse(id) {
+      Ok(id) -> database(fn(db) {
+        match find_record(db, id)? {
+          Some(record) -> action(db, record)
+          None -> Ok(view.notfound())
+        }
+      })
+      Error(_) -> view.notfound()
+    }
+    _ -> view.notfound()
+  }
+}
+
+_title(fields: form.Fields) -> Result(String, List(#(String, String))) {
+  match string.trim(fields.get("title")) {
+    "" -> Error([#("title", "Enter a title")])
+    title -> Ok(title)
+  }
+}
+
+/// Render the template `page` from the `views` directory with `fields`.
+render(views: String, page: String, status: Int, fields: List(#(String, Json))) -> http.Response {
+  view.render(view.template_path(views, page), status, fields)
+}
+
+_form(
+  request: http.Request,
+  views: String,
+  status: Int,
+  title: String,
+  target: String,
+  value: String,
+  message: String
+) -> http.Response {
+  let token = form.token(request)
+  let page = render(views, "form", status, [
+    #("heading", JString(title)),
+    #("target", JString(target)),
+    #("value", JString(value)),
+    #("message", JString(message)),
+    #("csrf", JString(token))
+  ])
+  form.protect(request, page, token)
+}

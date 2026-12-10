@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module router_test
+
+import hotspur/router
+
+test "paths match patterns segment by segment" {
+  assert router.matches("/books/:id", "/books/7")
+  assert router.matches("/books", "/books")
+  assert !router.matches("/books/:id", "/books/")
+  assert !router.matches("/books/:id", "/books/7/edit")
+  assert !router.matches("/authors/:id", "/books/7")
+}
+
+test "captures decode each parameter" {
+  assert router.captures("/books/:id/pages/:page", "/books/a%20b/pages/3") == Ok(
+    [
+      #("id", "a b"),
+      #("page", "3"),
+    ]
+  )
+  assert router.captures("/books", "/books") == Ok([])
+  assert router.captures("/books/:id", "/books/%zz") == Error(Nil)
+}
+
+test "fill writes a path from values and refuses unsafe ones" {
+  let values = fn(key) {
+    match key {
+      "id" -> Some("a/b c")
+      "dot" -> Some("..")
+      _ -> None
+    }
+  }
+  assert router.fill("/books/:id", values) == Ok("/books/a%2Fb%20c")
+  assert router.fill("/books/:dot", values) == Error(
+    "Missing or invalid route parameter: dot"
+  )
+  assert router.fill("/books/:missing", values) == Error(
+    "Missing or invalid route parameter: missing"
+  )
+  assert router.fill("/about", values) == Ok("/about")
+}
+
+test "near paths are one typo from a pattern" {
+  assert router.near("/books/:id", "/bokos/7") == False
+  assert router.near("/books/:id", "/book/7")
+  assert router.near("/books/:id", "/bookss/7")
+  assert !router.near("/books/:id", "/books/7")
+  assert !router.near("/books/:id", "/films/7")
+  assert !router.near("/books", "/book/7")
+}

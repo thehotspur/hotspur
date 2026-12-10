@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Two settings at the edge of every request: whether a reverse proxy may
+//// tell Hotspur the request's real scheme and host, and the security
+//// headers every response carries.
+////
+//// **Proxies.** Behind a proxy that ends TLS, Hotspur sees plain HTTP from
+//// the proxy. With `[server] trust_proxy = true`, it takes the scheme from
+//// `X-Forwarded-Proto` and the host from `X-Forwarded-Host`, so sessions,
+//// CSRF checks and WebSocket origin checks see the address the browser
+//// used. Turn it on only when every request comes through the proxy (keep
+//// `[server] host` on loopback or a private network): otherwise a client
+//// could send the headers itself.
+////
+//// Porch does the reading and the headers.
+////
+//// **Headers.** Every response gets `X-Content-Type-Options: nosniff`,
+//// `Referrer-Policy: strict-origin-when-cross-origin` and
+//// `X-Frame-Options: SAMEORIGIN`, and in production an HTTPS response
+//// also gets `Strict-Transport-Security`. A header the app already set is
+//// left as it is.
+
+module security
+
+import hotspur/context
+import pooka/http
+import porch
+
+/// Trust a reverse proxy's forwarded headers from now on. `app.run` sets
+/// this from `[server] trust_proxy`.
+trust_proxy(trusted: Bool) -> Nil {
+  context.set_global("trust_proxy", trusted)
+}
+
+/// Whether forwarded headers are trusted.
+proxy_trusted() -> Bool {
+  context.global("trust_proxy") == Some(True)
+}
+
+/// The request as the browser sent it, when a trusted proxy says so.
+forwarded(request: http.Request) -> http.Request {
+  match proxy_trusted() {
+    False -> request
+    True -> from_proxy(request)
+  }
+}
+
+/// Apply `Forwarded`, or `X-Forwarded-Proto` and `X-Forwarded-Host`,
+/// whatever the setting. Only the nearest proxy's value counts, and a value
+/// that is not a plain scheme or host is ignored.
+from_proxy(request: http.Request) -> http.Request {
+  porch.forwarded(request)
+}
+
+/// Add the security headers a response lacks. `production` adds HSTS to
+/// HTTPS responses.
+headers(request: http.Request, response: http.Response, production: Bool) -> http.Response {
+  let policy = match production {
+    True -> porch.defaults()
+    False -> porch.without_transport_security(porch.defaults())
+  }
+  porch.secure(policy, request, response)
+}

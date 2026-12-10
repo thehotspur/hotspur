@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Route paths: whether a request path fits a route pattern such as
+//// `/books/:id`, what its parameters are, how to write a path from a
+//// pattern and values, and which patterns a mistyped path was close to.
+////
+//// A pattern is split at `/`. A segment starting with `:` names a
+//// parameter, which matches any non-empty segment; every other segment
+//// must match exactly.
+
+module router
+
+import pooka/http
+import pooka/list
+import pooka/string
+
+/// Does `path` fit `pattern`?
+matches(pattern: String, path: String) -> Bool {
+  _match_segments(string.split(pattern, "/"), string.split(path, "/"))
+}
+
+/// The parameters of a path that fits `pattern`, decoded from
+/// percent-encoding, in order. A parameter that is not valid
+/// percent-encoding is an error.
+captures(pattern: String, path: String) -> Result(List(#(String, String)), Nil) {
+  _captures(list.zip(string.split(pattern, "/"), string.split(path, "/")), [])
+}
+
+/// Write a path from `pattern`, taking each parameter's value from
+/// `value` and percent-encoding it. A missing, empty, `.` or `..` value is
+/// an error that names the parameter.
+fill(pattern: String, value: fn(String) -> Option(String)) -> Result(
+  String,
+  String
+) {
+  let segments = list.try_map(string.split(pattern, "/"), fn(segment) {
+    match string.starts_with(segment, ":") {
+      False -> Ok(segment)
+      True -> {
+        let key = string.drop_start(segment, 1)
+        match value(key) {
+          None | Some("") | Some(".") | Some("..") -> Error(
+            "Missing or invalid route parameter: " + key
+          )
+          Some(found) -> Ok(http.percent_encode(found))
+        }
+      }
+    }
+  })?
+  Ok(string.join(segments, "/"))
+}
+
+/// Is `path` one typo away from `pattern`: the same shape, with exactly
+/// one literal segment off by one character? Long paths are never near,
+/// so a client cannot make the server compare large inputs.
+near(pattern: String, path: String) -> Bool {
+  string.length(path) <= 512 && _near(
+    string.split(pattern, "/"),
+    string.split(path, "/"),
+    False
+  )
+}
+
+_match_segments(pattern: List(String), actual: List(String)) -> Bool {
+  match #(pattern, actual) {
+    #([], []) -> True
+    #([segment, ..rest], [value, ..remaining]) -> {
+      let matched = segment == value || (
+        string.starts_with(segment, ":") && value != ""
+      )
+      matched && _match_segments(rest, remaining)
+    }
+    _ -> False
+  }
+}
+
+_captures(pieces: List(#(String, String)), found: List(#(String, String))) -> Result(
+  List(#(String, String)),
+  Nil
+) {
+  match pieces {
+    [] -> Ok(list.reverse(found))
+    [#(pattern, value), ..rest] -> match string.starts_with(pattern, ":") {
+      False -> _captures(rest, found)
+      True -> {
+        let decoded = http.percent_decode(value)?
+        _captures(rest, [#(string.drop_start(pattern, 1), decoded), ..found])
+      }
+    }
+  }
+}
+
+// Suggest only routes of the same shape with exactly one close literal.
+_near(pattern: List(String), actual: List(String), changed: Bool) -> Bool {
+  match #(pattern, actual) {
+    #([], []) -> changed
+    #([expected, ..rest], [found, ..remaining]) -> match expected == found || (
+      string.starts_with(expected, ":") && found != ""
+    ) {
+      True -> _near(rest, remaining, changed)
+      False -> !changed && expected != "" && found != "" && _one_edit(
+        string.to_list(expected),
+        string.to_list(found)
+      ) && _near(rest, remaining, True)
+    }
+    _ -> False
+  }
+}
+
+_one_edit(left: List(Int), right: List(Int)) -> Bool {
+  match #(left, right) {
+    #([first, ..rest], [second, ..remaining]) if first == second -> _one_edit(
+      rest,
+      remaining
+    )
+    #([_, ..rest], [_, ..remaining]) -> rest == remaining || rest == right || left == remaining
+    #([_], []) | #([], [_]) -> True
+    _ -> False
+  }
+}

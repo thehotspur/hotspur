@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Files sent with `multipart/form-data`, written to disk as they arrive.
+////
+//// Declare an upload route with `app.upload(path, action)`, or turn another
+//// route into one with `accept_uploads()`. Hotspur reads the body a piece
+//// at a time and streams each file into a private directory for that
+//// request (`[uploads] directory`, `tmp/uploads` by default, owner-only).
+//// A slow disk holds the client back rather than filling memory.
+////
+//// The action then gets the text fields as an ordinary form, so
+//// `form.submit` and its CSRF check work unchanged, and the files through
+//// `upload.files(request)` or `upload.file(request, name)`. Each file stays
+//// in the request's directory until the action returns: `upload.keep` moves
+//// one somewhere permanent, and whatever is not kept is deleted, whether
+//// the action returned, failed, or the client went away. Nothing is ever
+//// placed under `public/` unless the app moves it there.
+////
+//// ```pooka
+//// module main
+////
+//// import hotspur as app
+//// import hotspur/form
+//// import hotspur/upload
+//// import hotspur/view
+//// import pooka/http
+////
+//// // Keep a book's cover where the app wants it. Anything not kept is
+//// // deleted when the action returns.
+//// cover(request: http.Request) -> http.Response {
+////   form.submit(request, fn(fields) {
+////     match upload.file(request, "cover") {
+////       Some(image) -> match upload.keep(image, "storage/covers/" + fields.get("id")) {
+////         Ok(Nil) -> http.redirect("/books")
+////         Error(_) -> view.error_page(500)
+////       }
+////       None -> view.error_page(422)
+////     }
+////   })
+//// }
+////
+//// main() {
+////   let route = app.upload("/books/:id/cover", cover).limit_body(5242880)
+////   assert route.accepts_uploads()
+//// }
+//// ```
+////
+//// Uploads are refused with 413 when the body, a part's headers or the
+//// number of parts or files is too large, 415 when the body is not
+//// `multipart/form-data`, 400 when it is malformed, 403 for a cross-site
+//// browser request, 503 when `[uploads] max_concurrent` are already
+//// arriving, and 507 when the files in progress would pass
+//// `[uploads] max_disk`. A client name (`File.filename`) is never used as
+//// a path; choose the destination yourself.
+////
+//// Formdata reads the body and writes the files; this module applies the
+//// app's settings and refusals, and hands the result to the action.
+
+module upload
+
+import formdata
+import hotspur/budget
+import hotspur/config.{Limits, Uploads}
+import hotspur/security
+import hotspur/context
+import pooka/bit_array
+import pooka/http
+import pooka/int
+import pooka/list
+import pooka/otp/atomics
+import pooka/path
+import pooka/string
+import whiplash
+import whiplash/body
+
+/// The header that carries the files from the upload reader to the action.
+/// Hotspur removes it from every request it did not build itself.
+manifest_header() -> String {
+  "x-hotspur-upload"
+}
+
+/// Remove a manifest a client sent, so only Hotspur can name upload files.
+strip(request: http.Request) -> http.Request {
+  match request.header(manifest_header()) {
+    None -> request
+    Some(_) -> http.Request(
+      request.method,
+      request.scheme,
+      request.host,
+      request.port,
+      request.path,
+      request.query,
+      list.filter(request.headers, fn(pair) {
+        string.lowercase(pair.0) != manifest_header()
+      }),
+      request.body
+    )
+  }
+}
+
+/// The files of an upload request, in the order they arrived. Empty for
+/// any other request.
+files(request: http.Request) -> List(formdata.File) {
+  match #(request.header(manifest_header()), context.global("upload_root")) {
+    #(Some(manifest), Some(root)) -> _read_manifest(root, manifest)
+    _ -> []
+  }
+}
+
+/// The file sent in the field `name`, when exactly one was.
+file(request: http.Request, name: String) -> Option(formdata.File) {
+  match list.filter(files(request), fn(found: formdata.File) {
+    found.field == name
+  }) {
+    [found] -> Some(found)
+    _ -> None
+  }
+}
+
+/// Keep a file by moving it to `destination`, which the app chooses. The
+/// parent directories are created; an existing file is never replaced.
+keep(file: formdata.File, destination: String) -> Result(Nil, String) {
+  formdata.keep(file, destination)
+}
+
+/// The shared state of a server's upload routes: the settings, the
+/// Formdata receiver, and the count of uploads arriving.
+class Receiver(
+  settings: Uploads,
+  receiver: formdata.Receiver,
+  html: Bool,
+  running: atomics.Counter
+) {
+  /// Read one upload route's request, at most `max_bytes` of it, and hand
+  /// the result to `handle`.
+  handler(max_bytes: Int, handle: fn(http.Request) -> http.Response) -> fn(
+    http.Request,
+    body.Reader
+  ) -> http.Response {
+    let shared = receiver
+    let limits = formdata.with_max_bytes(shared.limits, max_bytes)
+    let routed = formdata.Receiver(
+      shared.root,
+      limits,
+      shared.timeout,
+      shared.disk_used,
+      fn(request, refused: formdata.Refusal) {
+        match refused.status {
+          507 -> budget.warn(
+            "Uploads in progress reached [uploads] max_disk",
+            request
+          )
+          _ -> Nil
+        }
+        budget.refuse(request, html, refused.status, refused.detail)
+      }
+    )
+    let gate = Receiver(settings, receiver, html, running)
+    fn(request: http.Request, reader: body.Reader) {
+      _receive(gate, routed, handle, request, reader)
+    }
+  }
+}
+
+/// Prepare the upload directory every upload route shares. `timeout` is
+/// how long to wait for each piece of a body.
+receiver(settings: Uploads, html: Bool, timeout: Int, _longest: Int) -> Result(
+  Receiver,
+  String
+) {
+  let limits = formdata.Limits(
+    settings.max_bytes,
+    settings.max_parts,
+    settings.max_files,
+    65536,
+    16384,
+    settings.max_disk
+  )
+  let made = formdata.receiver(settings.directory, limits)?
+  context.set_global("upload_root", made.root)
+  let made = formdata.Receiver(
+    made.root,
+    made.limits,
+    timeout,
+    made.disk_used,
+    made.refuse
+  )
+  Ok(Receiver(settings, made, html, atomics.counter()))
+}
+
+_receive(
+  gate: Receiver,
+  routed: formdata.Receiver,
+  handle: fn(http.Request) -> http.Response,
+  request: http.Request,
+  reader: body.Reader
+) -> http.Response {
+  let admitted = budget.admit(gate.running, gate.settings.max_concurrent, fn() {
+    formdata.receive(
+      routed,
+      request,
+      fn(wait) { reader.read(wait) },
+      fn(_, form) {
+        handle(_rewritten(request, form))
+      }
+    )
+  })
+  match admitted {
+    Some(response) -> response
+    None -> {
+      budget.warn(
+        "Uploads in progress reached [uploads] max_concurrent",
+        request
+      )
+      budget.refuse(
+        request,
+        gate.html,
+        503,
+        "Too many uploads are arriving. Try again in a moment."
+      ).with_header("retry-after", "1")
+    }
+  }
+}
+
+// The action sees the text fields as an ordinary form, and the files
+// through the manifest header: the request's directory, then each file.
+_rewritten(request: http.Request, form: formdata.Form) -> http.Request {
+  let encoded = http.encode_query(form.fields)
+  let directory = match form.files {
+    [first, ..] -> path.basename(path.dirname(first.path))
+    [] -> ""
+  }
+  let manifest = [
+    directory,
+    ..list.map(form.files, fn(found: formdata.File) {
+      string.join(
+        [
+          http.percent_encode(found.field),
+          http.percent_encode(found.filename),
+          http.percent_encode(found.content_type),
+          int.to_string(found.size),
+        ],
+        ","
+      )
+    })
+  ]
+  request.with_body(bit_array.from_string(encoded)).with_header(
+    "content-type",
+    "application/x-www-form-urlencoded"
+  ).with_header(
+    "content-length",
+    int.to_string(string.byte_size(encoded))
+  ).with_header(manifest_header(), string.join(manifest, ";"))
+}
+
+_read_manifest(root: String, manifest: String) -> List(formdata.File) {
+  match string.split(manifest, ";") {
+    [name, ..entries] -> match _session_name(name) {
+      False -> []
+      True -> list.index_map(entries, fn(entry, index) {
+        match string.split(entry, ",") {
+          [field, filename, kind, size] -> match #(
+            http.percent_decode(field),
+            http.percent_decode(filename),
+            http.percent_decode(kind),
+            int.parse(size)
+          ) {
+            #(Ok(field), Ok(filename), Ok(kind), Ok(size)) -> Some(
+              formdata.File(
+                field,
+                filename,
+                kind,
+                size,
+                root + "/" + name + "/" + int.to_string(index)
+              )
+            )
+            _ -> None
+          }
+          _ -> None
+        }
+      })
+      |> list.filter_map(fn(found) { found })
+    }
+    [] -> []
+  }
+}
+
+// Only a name Formdata made: 32 lowercase hex digits, so a manifest can
+// never point outside the upload directory.
+_session_name(name: String) -> Bool {
+  string.length(name) == 32 && list.all(string.to_list(name), fn(c) {
+    c >= 48 && c <= 57 || c >= 97 && c <= 102
+  })
+}
+
+/// Listener settings whose body limit rises to `largest`, for a server
+/// with upload routes. Other requests are still held to their own limit
+/// by `gathered`.
+widened(settings: whiplash.Options, largest: Int) -> whiplash.Options {
+  let widened = whiplash.Options(
+    settings.port,
+    settings.acceptors,
+    settings.max_connections,
+    largest,
+    settings.request_timeout
+  ).with_address(settings.address())
+  match settings.retry() {
+    True -> widened.with_retry()
+    False -> widened
+  }
+}
+
+/// An ordinary request on a server with uploads: read its body, refusing
+/// it beyond `max_body` while it arrives rather than after.
+gathered(
+  request: http.Request,
+  reader: body.Reader,
+  max_body: Int,
+  limits: Limits,
+  html: Bool,
+  handle: fn(http.Request) -> http.Response
+) -> http.Response {
+  let request = strip(security.forwarded(request))
+  let too_large = fn() {
+    budget.refuse(
+      request,
+      html,
+      413,
+      "The request body is larger than " + int.to_string(max_body) + " bytes."
+    )
+  }
+  match budget.body_within(request, max_body) {
+    False -> too_large()
+    True -> match reader.all(max_body, limits.request_timeout) {
+      Ok(bytes) -> handle(request.with_body(bytes))
+      Error("request body exceeds the limit") -> too_large()
+      Error(_) -> budget.refuse(
+        request,
+        html,
+        408,
+        "The request body stopped arriving."
+      )
+    }
+  }
+}

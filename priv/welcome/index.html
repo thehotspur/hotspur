@@ -1,0 +1,65 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Welcome to Hotspur</title>
+<style>
+:root {
+  color-scheme: light;
+  --cream: #fff4e6;
+  --ink: #211c1b;
+  --orange: #ff6a00;
+  --amber: #ffb648;
+  --leather: #79452f;
+  --forest: #30463d;
+  --violet: #75618e;
+  background: var(--cream);
+  color: var(--ink);
+  font: 16px/1.55 system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+body { min-height: 100vh; margin: 0; display: grid; place-items: center; padding: clamp(1rem, 5vw, 4rem); }
+main { width: min(100%, 60rem); background: #fffaf4; border: 1px solid #edd4bb; border-radius: 1.5rem; overflow: hidden; }
+.hero { display: grid; grid-template-columns: 1fr minmax(10rem, 35%); align-items: center; gap: 1.5rem; padding: clamp(1.5rem, 5vw, 4rem); background: linear-gradient(125deg, #fffaf4 30%, #ffddb0); border-top: .4rem solid var(--orange); }
+.status { color: var(--forest); font-weight: 700; }
+.status::before { content: ""; display: inline-block; width: .65em; height: .65em; margin-right: .55em; background: var(--forest); border-radius: 50%; }
+h1 { font-size: clamp(2.35rem, 5.6vw, 4.35rem); line-height: 1.03; letter-spacing: -.055em; margin: .35em 0 .25em; }
+p { margin: .75em 0 0; }
+.hero p:last-child { max-width: 38ch; color: var(--leather); }
+img { display: block; width: 100%; height: auto; }
+.details { padding: clamp(1.5rem, 4vw, 2.5rem) clamp(1.5rem, 5vw, 4rem); }
+dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; margin: 0; }
+dt { color: var(--violet); font-weight: 700; }
+dd { margin: .25rem 0 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.next { border-top: 1px solid #edd4bb; margin-top: 1.5rem; padding-top: 1rem; }
+code { color: var(--leather); font-size: .95em; }
+@media (max-width: 36rem) {
+  .hero { grid-template-columns: 1fr; }
+  img { max-width: 11rem; justify-self: center; }
+  dl { grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr)); }
+}
+</style>
+</head>
+<body>
+<main>
+  <section class="hero" aria-labelledby="welcome">
+    <div>
+      <p class="status">Development server running</p>
+      <h1 id="welcome">Welcome to Hotspur</h1>
+      <p>Your app is listening on Whiplash and ready for its first route.</p>
+    </div>
+    {{mascot}}
+  </section>
+  <section class="details" aria-label="Toolchain and first steps">
+    <dl>
+      <div><dt>Pooka</dt><dd>{{pooka}}</dd></div>
+      <div><dt>Hotspur</dt><dd>{{hotspur}}</dd></div>
+      <div><dt>Erlang/OTP</dt><dd>{{otp}}</dd></div>
+    </dl>
+    <p class="next">To serve your own home page, register <code>app.get("/", Home().index)</code> in <code>routes.pooka</code>.</p>
+  </section>
+</main>
+</body>
+</html>

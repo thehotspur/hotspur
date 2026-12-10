@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// JSON handlers used by the API scaffold.
+
+module api_crud
+
+import hotspur as app
+import hotspur/crud
+import hiccup
+import pooka/http
+import pooka/int
+import pooka/json.{JArray, JInt, JObject, JString, Json}
+import pooka/list
+import pooka/string
+import sqliter
+import sqliter/error
+
+/// A JSON API over a CRUD store, mounted at `path`: list, show, create,
+/// update and delete, with problem details for every failure.
+class Resource(store: crud.Store, path: String) {
+  index(_request: http.Request) -> http.Response {
+    crud.database(fn(db) {
+      let records = store.all(db)?
+      Ok(_json(200, JArray(list.map(records, _record))))
+    })
+  }
+
+  create(request: http.Request) -> http.Response {
+    _with_title(request, fn(title) {
+      crud.database(fn(db) {
+        let record = store.create_record(db, title)?
+        Ok(
+          _json(201, _record(record)).with_header(
+            "location",
+            path + "/" + int.to_string(record.id)
+          )
+        )
+      })
+    })
+  }
+
+  show(_request: http.Request, params: app.Params) -> http.Response {
+    _member(store, params, fn(_db, record) { Ok(_json(200, _record(record))) })
+  }
+
+  update(request: http.Request, params: app.Params) -> http.Response {
+    _with_title(request, fn(title) {
+      _member(store, params, fn(db, record) {
+        store.update(db, record.id, title)?
+        Ok(_json(200, _record(crud.Record(record.id, title))))
+      })
+    })
+  }
+
+  remove(_request: http.Request, params: app.Params) -> http.Response {
+    _member(store, params, fn(db, record) {
+      store.delete(db, record.id)?
+      Ok(http.Response(204, [], <<>>))
+    })
+  }
+}
+
+_member(
+  store: crud.Store,
+  params: app.Params,
+  action: fn(sqliter.Connection, crud.Record) -> Result(
+    http.Response,
+    error.Error
+  )
+) -> http.Response {
+  match params.get("id") {
+    Some(input) -> match int.parse(input) {
+      Ok(id) -> crud.database(fn(db) {
+        match store.find(db, id)? {
+          Some(record) -> action(db, record)
+          None -> Ok(_error(404, "No record has that id."))
+        }
+      })
+      Error(_) -> _error(404, "No record has that id.")
+    }
+    None -> _error(404, "No record has that id.")
+  }
+}
+
+_with_title(request: http.Request, action: fn(String) -> http.Response) -> http.Response {
+  match request.header("content-type") {
+    Some(media) -> match string.split(media, ";") {
+      ["application/json", ..] -> match request.text() {
+        Ok(body) -> match json.decode_with_limits(
+          body,
+          string.byte_size(body),
+          64
+        ) {
+          Ok(value) -> match json.get(value, "title") {
+            Some(JString(title)) -> match string.trim(title) {
+              "" -> hiccup.invalid(
+                [hiccup.FieldError("#/title", "is required")]
+              )
+              title -> action(title)
+            }
+            _ -> hiccup.invalid([hiccup.FieldError("#/title", "is required")])
+          }
+          Error(_) -> _error(400, "The body is not valid JSON.")
+        }
+        Error(_) -> _error(400, "The body is not valid JSON.")
+      }
+      _ -> _error(415, "Send the body as application/json.")
+    }
+    None -> _error(415, "Send the body as application/json.")
+  }
+}
+
+/// The OpenAPI contract for one scaffolded action, so the generated routes
+/// appear in `hotspur openapi export` and the development API docs.
+///
+/// ```pooka
+/// module main
+///
+/// import hotspur as app
+/// import hotspur/api_crud
+/// import hotspur/inspection
+/// import pooka/http
+/// import pooka/json
+///
+/// main() {
+///   let index = app.get("/api/books", fn(_request) { http.json(200, "[]") })
+///     .named("book_controller.index")
+///     .documented(api_crud.contract("index", "Book"))
+///   let document = inspection.openapi([index], "Books")
+///   assert json.path(document, ["paths", "/api/books", "get", "operationId"]) == Some(
+///     json.JString("book_controller.index"),
+///   )
+/// }
+/// ```
+contract(action: String, model: String) -> app.Contract {
+  let record = JObject([
+    #("type", JString("object")),
+    #("required", JArray([JString("id"), JString("title")])),
+    #("properties", JObject([
+      #("id", JObject([#("type", JString("integer"))])),
+      #("title", JObject([#("type", JString("string"))]))
+    ]))
+  ])
+  let input = JObject([
+    #("type", JString("object")),
+    #("required", JArray([JString("title")])),
+    #("properties", JObject([
+      #(
+        "title",
+        JObject([#("type", JString("string")), #("minLength", JInt(1))])
+      )
+    ]))
+  ])
+  match action {
+    "index" -> app.Contract(
+      "List " + model + " records",
+      JObject([#("type", JString("array")), #("items", record)]),
+      None
+    )
+    "create" -> app.Contract("Create a " + model, record, Some(input)).responding(
+      201
+    )
+    "show" -> app.Contract("Show a " + model, record, None)
+    "update" -> app.Contract(
+      "Change a " + model + "'s title",
+      record,
+      Some(input)
+    )
+    "remove" -> app.Contract("Delete a " + model, JObject([]), None).responding(
+      204
+    )
+    _ -> app.Contract(model + " " + action, JObject([]), None)
+  }
+}
+
+_record(record: crud.Record) -> Json {
+  JObject([#("id", JInt(record.id)), #("title", JString(record.title))])
+}
+
+_error(status: Int, message: String) -> http.Response {
+  hiccup.respond(status, message)
+}
+
+_json(status: Int, body: Json) -> http.Response {
+  http.json(status, json.encode(body))
+}

@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module assets_test
+
+import hotspur/assets
+import pooka/file
+import pooka/http
+
+test "assets serve regular files and stop at unsafe or undecodable segments" {
+  let directory = "assets/hotspur-asset-test"
+  let asset = directory + "/app.css"
+  let hidden = directory + "/.private.css"
+  let assert Ok(Nil) = file.create_directories(directory)
+  let assert Ok(Nil) = file.write(asset, "body {}")
+  let assert Ok(Nil) = file.write(hidden, "private")
+  let read = fn(path) { assets.response(http.default_request().with_path(path)) }
+  let assert Some(reply) = read("/assets/hotspur-asset-test/app.css")
+  assert reply.status == 200
+  assert reply.header("content-type") == Some("text/css; charset=utf-8")
+  assert reply.text() == Ok("body {}")
+  assert read("/assets/hotspur-asset-test/.private.css") == None
+  assert read("/assets/%2e%2e/pooka.toml") == None
+  assert read("/assets/hotspur-asset-test%2fapp.css") == None
+  assert read("/assets/hotspur-asset-test%5capp.css") == None
+  assert read("/assets/%00") == None
+  assert read("/assets/%zz") == None
+  assert file.delete(hidden) == Ok(Nil)
+  assert file.delete(asset) == Ok(Nil)
+  assert file.remove_directory(directory) == Ok(Nil)
+}

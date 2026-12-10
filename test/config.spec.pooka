@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module config_test
+
+import envolve
+import hotspur/config.{Connection}
+import pooka/string
+import tome
+
+_load(toml: String, values: List(#(String, String))) -> Result(
+  config.Config,
+  String
+) {
+  let assert Ok(parsed) = tome.parse(toml)
+  config.from(
+    "development",
+    parsed,
+    envolve.Source(values),
+    "config/development.toml"
+  )
+}
+
+test "defaults fill everything except the SQLite file" {
+  let assert Error(message) = _load("", [])
+  assert string.contains(
+    message,
+    "Set [database] path in config/development.toml"
+  )
+  let assert Ok(loaded) = _load(
+    "[database]\npath = \"storage/app.sqlite3\"",
+    []
+  )
+  assert loaded.server.port == 4000
+  assert loaded.server.host == "127.0.0.1"
+  assert loaded.database.adapter == config.Adapter.Sqlite
+  assert loaded.database.path == "storage/app.sqlite3"
+  assert loaded.database.pool == 5
+  assert loaded.secret == None
+}
+
+test "TOML settings are read" {
+  let assert Ok(loaded) = _load(
+    "[server]\nport = 4100\nhost = \"0.0.0.0\"\n[database]\nadapter = \"postgres\"\nurl = \"postgres://app@db.local/shop\"\npool = 10",
+    []
+  )
+  assert loaded.server.port == 4100
+  assert loaded.server.host == "0.0.0.0"
+  assert loaded.database.adapter == config.Adapter.Postgres
+  assert loaded.database.connection == Some(
+    Connection("db.local", 5432, "app", "", "shop")
+  )
+  assert loaded.database.pool == 10
+}
+
+test "environment variables win over TOML" {
+  let assert Ok(loaded) = _load(
+    "[server]\nport = 4100\n[database]\npath = \"storage/app.sqlite3\"",
+    [
+      #("PORT", "5000"),
+      #("HOST", "::"),
+      #("DATABASE_URL", "mysql://shop:s3cret@127.0.0.1:53306/catalogue"),
+      #("DATABASE_POOL", "3"),
+      #("SECRET_KEY_BASE", "a-long-secret")
+    ]
+  )
+  assert loaded.server.port == 5000
+  assert loaded.server.host == "::"
+  assert loaded.database.adapter == config.Adapter.Mysql
+  assert loaded.database.connection ==
+  Some(Connection("127.0.0.1", 53306, "shop", "s3cret", "catalogue"))
+  assert loaded.database.pool == 3
+  assert loaded.secret == Some("a-long-secret")
+}
+
+test "a SQLite file comes from HOTSPUR_DATABASE, then a sqlite URL, then TOML" {
+  let toml = "[database]\npath = \"storage/app.sqlite3\""
+  let assert Ok(from_url) = _load(
+    toml,
+    [#("DATABASE_URL", "sqlite:storage/other.sqlite3")]
+  )
+  assert from_url.database.path == "storage/other.sqlite3"
+  let assert Ok(absolute) = _load(
+    toml,
+    [#("DATABASE_URL", "sqlite:///var/lib/app.sqlite3")]
+  )
+  assert absolute.database.path == "/var/lib/app.sqlite3"
+  let assert Ok(chosen) = _load(
+    toml,
+    [
+      #("HOTSPUR_DATABASE", "/srv/live.sqlite3"),
+      #("DATABASE_URL", "sqlite:x.sqlite3")
+    ]
+  )
+  assert chosen.database.path == "/srv/live.sqlite3"
+}
+
+test "database URLs decode credentials and default the port" {
+  assert config.connection("postgresql://me:p%40ss@word@localhost/app") ==
+  Ok(Connection("localhost", 5432, "me", "p@ss@word", "app"))
+  assert config.connection("mysql://root@db/catalogue?ssl=true") ==
+  Ok(Connection("db", 3306, "root", "", "catalogue"))
+  assert config.connection("postgres://db:5433/app") ==
+  Ok(Connection("db", 5433, "", "", "app"))
+  let assert Error(_) = config.connection("postgres://user@/app")
+  let assert Error(_) = config.connection("postgres://user@db")
+  let assert Error(_) = config.connection("redis://db/0")
+}
+
+test "bad values are named in the error" {
+  let toml = "[database]\npath = \"x.sqlite3\""
+  assert _load(toml, [#("PORT", "eighty")]) == Error("PORT must be a number")
+  let assert Error(range) = _load("[server]\nport = 70000\n" + toml, [])
+  assert string.contains(range, "between 1 and 65535")
+  let assert Error(pool) = _load(toml, [#("DATABASE_POOL", "0")])
+  assert string.contains(pool, "DATABASE_POOL")
+  let assert Error(adapter) = _load("[database]\nadapter = \"oracle\"", [])
+  assert string.contains(adapter, "sqlite, postgres or mysql")
+  let assert Error(missing) = _load("[database]\nadapter = \"postgres\"", [])
+  assert string.contains(missing, "Set DATABASE_URL")
+}
+
+test "the MySQL TLS CA bundle comes from the environment or TOML" {
+  let toml = "[database]\nurl = \"mysql://app@db.local/shop\"\nmysql_tls_ca_file = \"ca.pem\""
+  let assert Ok(configured) = _load(toml, [])
+  assert configured.database.mysql_tls_ca_file() == Some("ca.pem")
+  let assert Ok(overridden) = _load(
+    toml,
+    [#("DATABASE_MYSQL_TLS_CA_FILE", "/srv/mysql.pem")]
+  )
+  assert overridden.database.mysql_tls_ca_file() == Some("/srv/mysql.pem")
+  let assert Error(_) = _load(toml, [#("DATABASE_MYSQL_TLS_CA_FILE", " ")])
+}

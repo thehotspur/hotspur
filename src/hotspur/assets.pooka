@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Serve public app assets without requiring an application route.
+
+module assets
+
+import pooka/file
+import pooka/http
+import pooka/list
+import pooka/otp/system
+import pooka/path
+import pooka/string
+
+// The entry itself, never what a link points to.
+_kind(path: String) -> String {
+  match file.link_info(path) {
+    Ok(found) -> match found.kind {
+      file.FileKind.Directory -> "directory"
+      file.FileKind.Regular -> "regular"
+      _ -> ""
+    }
+    Error(_) -> ""
+  }
+}
+
+/// Framework-owned files that may be served over HTTP.
+framework_asset(name: String) -> Option(BitArray) {
+  let relative = match name {
+    "hotspur.js" -> Some("navigation/hotspur.js")
+    _ -> None
+  }
+  match relative {
+    Some(path) -> match system.private_directory("hotspur") {
+      Some(directory) -> match file.read_bytes(directory + "/" + path) {
+        Ok(bytes) -> Some(bytes)
+        Error(_) -> None
+      }
+      None -> None
+    }
+    None -> None
+  }
+}
+
+/// The answer to a GET or HEAD for a file under `/assets/`, read from the
+/// app's `assets` directory, or `None` when there is no such file. Links
+/// are never followed, and paths cannot leave the directory.
+response(request: http.Request) -> Option(http.Response) {
+  match #(request.method, request.checked_segments()) {
+    #(http.Get, Ok(["assets", first, ..rest])) | #(
+      http.Head,
+      Ok(["assets", first, ..rest])
+    ) -> {
+      let segments = [first, ..rest]
+      match _read("assets", segments) {
+        Some(contents) -> {
+          let path = string.join(segments, "/")
+          Some(http.Response(
+            200,
+            [
+              #("content-type", _mime(path)),
+              #("x-content-type-options", "nosniff")
+            ],
+            contents
+          ))
+        }
+        None -> None
+      }
+    }
+    _ -> None
+  }
+}
+
+// Each directory and the final file must be real entries, not symlinks.
+_read(root: String, segments: List(String)) -> Option(BitArray) {
+  match #(_kind(root), segments) {
+    #("directory", [first, ..rest]) if first != "" -> {
+      match _safe(first) {
+        False -> None
+        True -> {
+          let path = path.join([root, first])
+          match rest {
+            [] -> match _kind(path) {
+              "regular" -> match file.read_bytes(path) {
+                Ok(bytes) -> Some(bytes)
+                Error(_) -> None
+              }
+              _ -> None
+            }
+            _ -> _read(path, rest)
+          }
+        }
+      }
+    }
+    _ -> None
+  }
+}
+
+_safe(segment: String) -> Bool {
+  !string.starts_with(segment, ".") &&
+  !list.any(["/", "\\", ":", "\u{0000}"], fn(character) {
+    string.contains(segment, character)
+  })
+}
+
+_mime(path: String) -> String {
+  match list.reverse(string.split(string.lowercase(path), ".")) {
+    ["css", ..] -> "text/css; charset=utf-8"
+    ["js", ..] | ["mjs", ..] -> "text/javascript; charset=utf-8"
+    ["png", ..] -> "image/png"
+    ["jpg", ..] | ["jpeg", ..] -> "image/jpeg"
+    ["svg", ..] -> "image/svg+xml"
+    ["webp", ..] -> "image/webp"
+    ["ico", ..] -> "image/x-icon"
+    ["woff2", ..] -> "font/woff2"
+    _ -> "application/octet-stream"
+  }
+}

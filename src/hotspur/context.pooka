@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Named state for Hotspur's own modules: values for the request being
+//// handled, and values for the whole node.
+////
+//// Request values live in the dictionary of the process handling the
+//// request, through pooka_otp's `dictionary`. `scoped` sets one for the length
+//// of some work and puts the previous value back afterwards, even when the
+//// work crashes, because Whiplash may reuse the process. Node values live in
+//// persistent terms, through `persistent.named`.
+////
+//// Every name has one type, chosen by the module that owns it. Names are
+//// Hotspur's own constants, never request input, and are kept apart from
+//// other libraries' labels with a `hotspur/` prefix. This is internal to
+//// Hotspur: applications pass state explicitly instead.
+
+module context
+
+import pooka/otp/dictionary
+import pooka/otp/persistent
+
+_entry(name: String) -> dictionary.Entry(a) {
+  dictionary.entry("hotspur/" + name)
+}
+
+_slot(name: String) -> persistent.Slot(a) {
+  persistent.named("hotspur/" + name)
+}
+
+/// The request value under `name`.
+get(name: String) -> Option(a) {
+  _entry(name).get()
+}
+
+/// Set the request value under `name`, returning the one it replaced.
+put(name: String, value: a) -> Option(a) {
+  _entry(name).put(value)
+}
+
+/// Remove the request value under `name`, returning it.
+erase(name: String) -> Option(a) {
+  _entry(name).erase()
+}
+
+/// Put back what `put` or `erase` returned.
+restore(name: String, previous: Option(a)) -> Nil {
+  _entry(name).restore(previous)
+}
+
+/// Run `work` with `value` under `name`, then put the previous value back.
+scoped(name: String, value: a, work: fn() -> b) -> b {
+  _entry(name).scoped(value, work)
+}
+
+/// The node-wide value under `name`.
+global(name: String) -> Option(a) {
+  _slot(name).get()
+}
+
+/// Set the node-wide value under `name`. Every process on the node sees it.
+/// Writing is slow and reading is free: set values at startup or rarely.
+set_global(name: String, value: a) -> Nil {
+  _slot(name).put(value)
+}
+
+/// The node-wide value under `name`, made by `make` on first use. Concurrent
+/// first callers all get the same value.
+once(name: String, make: fn() -> a) -> a {
+  _slot(name).once(make)
+}

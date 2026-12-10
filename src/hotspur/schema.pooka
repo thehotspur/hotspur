@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Check JSON request bodies against the schema in a route's contract.
+////
+//// The schema that documents a route in OpenAPI is the one that checks its
+//// requests, so the docs and the server cannot disagree. Shapely does the
+//// checking; this module reads the request and answers with problem
+//// details when the body does not fit.
+
+module schema
+
+import hiccup.{FieldError}
+import pooka/http
+import pooka/json.{Json}
+import pooka/list
+import pooka/string
+import shapely
+
+/// Read a request's JSON body and check it. A body that is not JSON
+/// answers 415 or 400, and one that breaks the schema answers 422 listing
+/// every problem, all as problem details.
+///
+/// ```pooka
+/// module main
+///
+/// import hotspur/schema
+/// import pooka/bit_array
+/// import pooka/http
+/// import pooka/json.{JArray, JObject, JString}
+///
+/// main() {
+///   let book_input = JObject([
+///     #("type", JString("object")),
+///     #("required", JArray([JString("title")])),
+///   ])
+///   let assert Ok(request) = http.post("http://127.0.0.1/books")
+///   let request =
+///     request.with_header("content-type", "application/json")
+///     .with_body(bit_array.from_string("{}"))
+///   match schema.body(request, book_input) {
+///     Ok(_book) -> panic as "a book needs a title"
+///     // 422, listing the missing title.
+///     Error(response) -> assert response.status == 422
+///   }
+/// }
+/// ```
+body(request: http.Request, expected: Json) -> Result(Json, http.Response) {
+  let media = match request.header("content-type") {
+    Some(value) -> match string.split(value, ";") {
+      [first, ..] -> string.lowercase(string.trim(first))
+      [] -> ""
+    }
+    None -> ""
+  }
+  match media == "application/json" || string.ends_with(media, "+json") {
+    False -> Error(hiccup.respond(415, "Send the body as application/json."))
+    True -> match request.text() {
+      Error(_) -> Error(hiccup.respond(400, "The body is not UTF-8 text."))
+      Ok(text) -> match shapely.parse(text, expected) {
+        Ok(value) -> Ok(value)
+        // Text that is not JSON is one violation at the root.
+        Error([shapely.Violation("#", detail)]) if string.starts_with(
+          detail,
+          "is not valid JSON"
+        ) -> Error(hiccup.respond(400, "The body " + detail + "."))
+        Error(violations) -> Error(hiccup.invalid(_field_errors(violations)))
+      }
+    }
+  }
+}
+
+/// Every way `value` breaks `expected`, each with a JSON Pointer to the
+/// offending value. An empty list means the value fits.
+check(expected: Json, value: Json) -> List(FieldError) {
+  _field_errors(shapely.check(expected, value))
+}
+
+/// Whether text is a calendar date written `YYYY-MM-DD`.
+is_date(text: String) -> Bool {
+  shapely.is_date(text)
+}
+
+_field_errors(violations: List(shapely.Violation)) -> List(FieldError) {
+  list.map(violations, fn(found: shapely.Violation) {
+    FieldError(found.pointer, found.detail)
+  })
+}

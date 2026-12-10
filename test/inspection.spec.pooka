@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module inspection_test
+
+import hotspur
+import hotspur/inspection
+import pooka/http
+import pooka/json.{JObject, JString}
+import pooka/list
+import pooka/string
+
+test "OpenAPI groups HTTP methods by path and lists named parameters" {
+  let action = fn(_) { http.text(200, "OK") }
+  let schema = JObject([#("type", JString("object"))])
+  let contract = hotspur.Contract("Book", schema, None)
+  let routes = [
+    hotspur.get("/books/:id", action).documented(contract),
+    hotspur.post("/books/:id", action).documented(contract),
+    hotspur.get("/internal", action)
+  ]
+  let output = inspection.openapi(routes, "Books") |> json.encode
+  assert string.contains(output, "\"/books/{id}\"")
+  assert string.contains(output, "\"get\"")
+  assert string.contains(output, "\"post\"")
+  assert string.contains(output, "\"in\":\"path\"")
+  assert !string.contains(output, "/internal")
+}
+
+test "route output aligns columns in dispatch order and counts entries" {
+  let action = fn(_) { http.text(200, "OK") }
+  let routes = [
+    hotspur.get("/", action).named("Home.index"),
+    hotspur.post("/books/:id", action)
+  ]
+  assert inspection.format_routes([], False) == "No application routes registered."
+  assert inspection.format_routes(routes, False) ==
+  "--------------------------------\nMethod   Path         Action\n--------------------------------\nGET      /            Home.index\nPOST     /books/:id   —\n--------------------------------\nSUM: 2 routes\n--------------------------------"
+}
+
+test "OpenAPI documents each contract's success status" {
+  let action = fn(_) { http.text(200, "OK") }
+  let schema = JObject([#("type", JString("object"))])
+  let routes = [
+    hotspur.get("/books", action).documented(
+      hotspur.Contract("List", schema, None)
+    ),
+    hotspur.post("/books", action).documented(
+      hotspur.Contract("Create", schema, Some(schema)).responding(201)
+    ),
+    hotspur.delete_named("/books/:id", fn(_, _) { http.text(204, "") }).documented(
+      hotspur.Contract("Delete", schema, None).responding(204)
+    )
+  ]
+  let output = inspection.openapi(routes, "Books") |> json.encode
+  assert string.contains(
+    output,
+    "\"responses\":{\"200\":{\"description\":\"Successful response\",\"content\""
+  )
+  assert string.contains(
+    output,
+    "\"responses\":{\"201\":{\"description\":\"Created\",\"content\""
+  )
+  assert string.contains(
+    output,
+    "\"responses\":{\"204\":{\"description\":\"No content\"},\"404\""
+  )
+}
+
+test "OpenAPI names operations and documents their problem responses" {
+  let action = fn(_) { http.text(200, "OK") }
+  let schema = JObject([#("type", JString("object"))])
+  let routes = [
+    hotspur.get_named("/books/:id", fn(_, _) { http.text(200, "OK") }).named(
+      "Books.show"
+    ).documented(hotspur.Contract("Show", schema, None)),
+    hotspur.post("/books", action).documented(
+      hotspur.Contract("Create", schema, Some(schema)).responding(201)
+    )
+  ]
+  let output = inspection.openapi(routes, "Books") |> json.encode
+  assert string.contains(output, "\"operationId\":\"Books.show\"")
+  assert string.contains(output, "\"operationId\":\"post_books\"")
+  assert string.contains(
+    output,
+    "\"404\":{\"description\":\"Not Found\",\"content\":{\"application/problem+json\":{\"schema\":{\"$ref\":\"#/components/schemas/Problem\"}}}}"
+  )
+  assert string.contains(
+    output,
+    "\"422\":{\"description\":\"Unprocessable Content\""
+  )
+  assert string.contains(
+    output,
+    "\"415\":{\"description\":\"Unsupported Media Type\""
+  )
+  assert string.contains(
+    output,
+    "\"components\":{\"schemas\":{\"Problem\":{\"type\":\"object\""
+  )
+}
+
+test "bearer contracts document security and preserve status in either order" {
+  let action = fn(_) { http.text(200, "OK") }
+  let contract = hotspur.Contract("Write", JObject([]), None)
+  let secured = contract.requiring_bearer().responding(201)
+  assert secured.status() == 201
+  assert secured.bearer_required()
+  assert contract.responding(204).requiring_bearer().status() == 204
+  let routes = [
+    hotspur.get("/books", action).documented(contract),
+    hotspur.post("/books", action).documented(secured)
+  ]
+  let output = json.encode(inspection.openapi(routes, "Books"))
+  assert string.contains(output, "\"security\":[{\"bearerAuth\":[]}]")
+  assert string.contains(
+    output,
+    "\"bearerAuth\":{\"type\":\"http\",\"scheme\":\"bearer\"}"
+  )
+  assert string.contains(output, "\"401\":")
+  assert list.length(string.split(output, "\"security\":")) == 2
+}

@@ -1,0 +1,563 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Generate a resource from one declaration: its migration, typed model,
+//// field list, controller, routes, views and test.
+////
+////     hotspur generate scaffold Book title:string summary:text:optional pages:int
+
+module scaffold
+
+import hotspur/cli/model_generator.{Field}
+import plurally
+import hotspur/cli/project
+import hotspur/terminal
+import pooka/file
+import pooka/int
+import pooka/io
+import pooka/list
+import pooka/result
+import pooka/string
+import tome
+
+/// What to do with a file that already exists with different content:
+/// ask in a terminal, keep it, or replace it.
+enum Choice {
+  Ask,
+  Skip,
+  Force
+}
+
+/// `pretend` shows the plan without writing anything.
+class Options(pretend: Bool, choice: Choice)
+
+/// Generate a model with its migration, routes, controller, views and
+/// tests, from a model name and field definitions.
+generate(model: String, definitions: List(String), options: Options) -> Result(
+  Nil,
+  String
+) {
+  let fields = _fields(model, definitions)?
+  let manifest = _read("pooka.toml")?
+  let config = result.map_error(tome.parse(manifest), fn(_) {
+    "Invalid pooka.toml"
+  })?
+  match tome.get(config, "name") {
+    Some(tome.TString(name)) -> _generate(name, model, fields, options)
+    _ -> Error("Missing project name in pooka.toml")
+  }
+}
+
+_fields(model: String, definitions: List(String)) -> Result(List(Field), String) {
+  let _ = match string.to_list(model) {
+    [first, ..rest] if first >= 65 && first <= 90 && list.all(rest, fn(c) {
+      c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57
+    }) -> Ok(Nil)
+    _ -> Error("Use a capitalized model name such as Book")
+  }?
+  let fields = list.try_map(definitions, model_generator.field)?
+  let names = list.map(fields, fn(field: Field) { field.name })
+  match #(fields, names == list.unique(names)) {
+    #([], _) -> Error(
+      "Declare at least one field, such as title:string. Types: string, text, int, float, bool and date; add :optional to allow empty values."
+    )
+    #(_, False) -> Error("Use each field name once")
+    _ -> match list.find(fields, fn(field: Field) { field.reference != None }) {
+      Some(field) -> Error(
+        "Scaffolds do not generate references yet: " + field.name + ". Use hotspur generate model for a foreign key."
+      )
+      None -> Ok(fields)
+    }
+  }
+}
+
+_generate(name: String, model: String, fields: List(Field), options: Options) -> Result(
+  Nil,
+  String
+) {
+  let slug = plurally.snake(model)
+  let plural = plurally.plural(slug)
+  let root = "src/" + name + "/"
+  let routes_path = root + "routes.pooka"
+  let routes = _read(routes_path)?
+  let prefix = "  // hotspur:routes\n"
+  let marker = "// hotspur:imports\n"
+  let api = string.contains(routes, "// hotspur:api")
+  let base = match api {
+    True -> "/api/" + plural
+    False -> "/" + plural
+  }
+  let views = match api {
+    True -> ""
+    False -> root + "views/" + plural
+  }
+  let updated = _routes(routes, prefix, marker, name, slug, base, api)?
+  let migrations = result.map_error(
+    file.list_directory("priv/migrations"),
+    fn(_) { "Could not read priv/migrations" }
+  )?
+  // Running a scaffold again compares with its first migration rather than
+  // adding another that creates the same table.
+  let migration = match list.find(migrations, fn(file) {
+    string.ends_with(file, "_create_" + plural + ".sql")
+  }) {
+    Some(file) -> "priv/migrations/" + string.drop_end(file, 4)
+    None -> "priv/migrations/" + int.to_string(
+      _migration_number(migrations, 0) + 1
+    ) + "_create_" + plural
+  }
+  let changes = [
+    #(
+      root + "models/" + slug + ".pooka",
+      _model(model, slug, plural, base, views, fields)
+    ),
+    #(
+      root + "controllers/" + slug + "_controller.pooka",
+      _controller(name, slug, plural, api)
+    ),
+    #(migration + ".sql", _migration(plural, fields)),
+    #(migration + ".down.sql", "DROP TABLE \"" + plural + "\";\n"),
+    #(
+      "test/" + slug + ".spec.pooka",
+      _test(name, model, slug, plural, migration, fields)
+    )
+  ]
+  let changes = match api {
+    True -> changes
+    False -> list.concat(changes, [
+      #(
+        root + "views/" + plural + "/index.tuck.html",
+        _document(plural, _index_view(fields))
+      ),
+      #(
+        root + "views/" + plural + "/show.tuck.html",
+        _document(plural, _show_view(fields))
+      ),
+      #(
+        root + "views/" + plural + "/form.tuck.html",
+        _document(plural, _form_view(plural, fields))
+      ),
+      #(
+        root + "views/" + plural + "/_field.tuck.html",
+        _field_partial()
+      ),
+      #("assets/css/" + plural + ".css", _styles())
+    ])
+  }
+  // Apps generated before layouts existed get one; an existing layout is
+  // the app's own and is left alone.
+  let layout_path = root + "views/layouts/app.tuck.html"
+  let changes = match #(api, file.exists(layout_path)) {
+    #(False, Ok(False)) -> list.append(
+      changes,
+      #(layout_path, project.layout(name))
+    )
+    _ -> changes
+  }
+  // An existing registration means the routes already have this resource.
+  let registered = string.contains(routes, slug + "_controller.resource()")
+  let planned = list.map(changes, fn(entry) {
+    let #(path, content) = entry
+    match file.read(path) {
+      Error(_) -> Step(Action.Create, path, content)
+      Ok(current) if current == content -> Step(Action.Identical, path, content)
+      Ok(_) -> Step(Action.Conflict, path, content)
+    }
+  })
+  let decided = _decide(planned, options)?
+  let route = match registered {
+    True -> Step(Action.Identical, routes_path, routes)
+    False -> Step(Action.Route, routes_path, updated)
+  }
+  let steps = list.append(decided, route)
+  list.each(steps, fn(step) { io.println(_line(step)) })
+  match options.pretend {
+    True -> {
+      io.println(terminal.detail("Preview only: nothing was written."))
+      Ok(Nil)
+    }
+    False -> _write(list.filter_map(steps, fn(step) {
+      match step.action {
+        Action.Create | Action.Force | Action.Route -> Some(
+          #(step.path, step.content)
+        )
+        _ -> None
+      }
+    }))
+  }
+}
+
+enum Action {
+  Create,
+  Identical,
+  Conflict,
+  Force,
+  Skip,
+  Route
+}
+
+/// One file a scaffold writes: whether it creates or changes the file,
+/// its path, and its content.
+class Step(action: Action, path: String, content: String)
+
+// Settle every conflict before anything is written, so quitting leaves the
+// project as it was.
+_decide(steps: List(Step), options: Options) -> Result(List(Step), String) {
+  let conflicts = list.filter(steps, fn(step) {
+    step.action == Action.Conflict
+  })
+  match #(conflicts, options.choice, options.pretend) {
+    #([], _, _) -> Ok(steps)
+    #(_, Choice.Force, _) -> Ok(_settle(steps, fn(_) { Action.Force }))
+    #(_, Choice.Skip, _) -> Ok(_settle(steps, fn(_) { Action.Skip }))
+    #(_, Choice.Ask, True) -> Ok(steps)
+    #(_, Choice.Ask, False) -> match io.is_terminal() {
+      False -> Error(
+        int.to_string(list.length(conflicts)) + " file(s) already exist with different content: " + string.join(
+          list.map(conflicts, fn(step) { step.path }),
+          ", "
+        ) + ". Rerun with --skip to keep them or --force to replace them."
+      )
+      True -> _ask(steps, False, [])
+    }
+  }
+}
+
+_settle(steps: List(Step), choose: fn(Step) -> Action) -> List(Step) {
+  list.map(steps, fn(step) {
+    match step.action {
+      Action.Conflict -> Step(choose(step), step.path, step.content)
+      _ -> step
+    }
+  })
+}
+
+_ask(steps: List(Step), all: Bool, done: List(Step)) -> Result(
+  List(Step),
+  String
+) {
+  match steps {
+    [] -> Ok(list.reverse(done))
+    [step, ..rest] -> match #(step.action, all) {
+      #(Action.Conflict, True) -> _ask(rest, True, [
+        Step(Action.Force, step.path, step.content),
+        ..done
+      ])
+      #(Action.Conflict, False) -> {
+        let answer = match io.prompt(
+          terminal.failure("conflict") + "  " + step.path + " exists with different content. Overwrite? [y]es, [n]o, [a]ll, [q]uit (n): "
+        ) {
+          Ok(Some(text)) -> string.lowercase(string.trim(text))
+          _ -> "q"
+        }
+        match answer {
+          "y" | "yes" -> _ask(rest, False, [
+            Step(Action.Force, step.path, step.content),
+            ..done
+          ])
+          "a" | "all" -> _ask(rest, True, [
+            Step(Action.Force, step.path, step.content),
+            ..done
+          ])
+          "q" | "quit" -> Error("Stopped. Nothing was written.")
+          _ -> _ask(rest, False, [
+            Step(Action.Skip, step.path, step.content),
+            ..done
+          ])
+        }
+      }
+      _ -> _ask(rest, all, [step, ..done])
+    }
+  }
+}
+
+// One line per file, its action right-aligned as Rails prints them.
+_line(step: Step) -> String {
+  let #(word, paint) = match step.action {
+    Action.Create -> #("create", terminal.accent)
+    Action.Force -> #("force", terminal.accent)
+    Action.Route -> #("route", terminal.accent)
+    Action.Identical -> #("identical", terminal.detail)
+    Action.Skip -> #("skip", terminal.detail)
+    Action.Conflict -> #("conflict", terminal.failure)
+  }
+  paint(string.pad_start(word, 10, " ")) + "  " + step.path
+}
+
+_routes(
+  source: String,
+  prefix: String,
+  marker: String,
+  name: String,
+  slug: String,
+  base: String,
+  api: Bool
+) -> Result(String, String) {
+  match string.contains(source, prefix) && string.contains(source, marker) {
+    False -> Error("Missing scaffold markers in routes.pooka")
+    True -> {
+      let imported = string.replace(
+        source,
+        marker,
+        "import " + name + "/controllers/" + slug + "_controller as " + slug + "_controller\n" + marker
+      )
+      Ok(
+        string.replace(
+          imported,
+          prefix,
+          prefix + _registrations(base, slug + "_controller", api)
+        )
+      )
+    }
+  }
+}
+
+_migration_number(files: List(String), highest: Int) -> Int {
+  match files {
+    [] -> highest
+    [name, ..rest] -> match string.split(name, "_") {
+      [number, ..] -> match int.parse(number) {
+        Ok(n) if n > highest -> _migration_number(rest, n)
+        _ -> _migration_number(rest, highest)
+      }
+      [] -> _migration_number(rest, highest)
+    }
+  }
+}
+
+_write(changes: List(#(String, String))) -> Result(Nil, String) {
+  match changes {
+    [] -> Ok(Nil)
+    [#(path, content), ..rest] -> {
+      let directory = path |> string.split("/") |> list.reverse |> list.drop(1) |> list.reverse |> string.join(
+        "/"
+      )
+      let _ = result.map_error(file.create_directories(directory), fn(_) {
+        "Could not create " + directory
+      })?
+      let _ = _save(path, content)?
+      _write(rest)
+    }
+  }
+}
+
+_read(path: String) -> Result(String, String) {
+  result.map_error(file.read(path), fn(_) { "Could not read " + path })
+}
+
+_save(path: String, content: String) -> Result(Nil, String) {
+  result.map_error(file.write(path, content), fn(_) {
+    "Could not write " + path
+  })
+}
+
+_registrations(base: String, controller: String, api: Bool) -> String {
+  let routes = match api {
+    True -> [
+      #("get", "", "index"),
+      #("post", "", "create"),
+      #("get_named", "/:id", "show"),
+      #("patch_named", "/:id", "update"),
+      #("delete_named", "/:id", "remove")
+    ]
+    False -> [
+      #("get", "", "index"),
+      #("get", "/new", "new_form"),
+      #("post", "", "create"),
+      #("get", "/:id", "show"),
+      #("get", "/:id/edit", "edit"),
+      #("post", "/:id", "save"),
+      #("post", "/:id/delete", "remove")
+    ]
+  }
+  routes
+  |> list.map(fn(route) {
+    let #(method, suffix, action) = route
+    let contract = match api {
+      True -> ".documented(" + controller + ".contract(\"" + action + "\"))"
+      False -> ""
+    }
+    "  app." + method + "(\"" + base + suffix + "\", " + controller + ".resource()." + action + ").named(\"" + controller + "." + action + "\")" + contract + ",\n"
+  })
+  |> string.join("")
+}
+
+// The typed Norman model and the field list the resource runs on.
+_model(
+  model: String,
+  slug: String,
+  plural: String,
+  base: String,
+  views: String,
+  fields: List(Field)
+) -> String {
+  let typed = model_generator.source(
+    model,
+    slug,
+    model_generator.Field("id", "int", False, None),
+    fields
+  )
+  let declared = list.map(fields, fn(field: Field) {
+    let optional = match field.optional {
+      True -> ".optional()"
+      False -> ""
+    }
+    "    resources.field(\"" + field.name + "\", \"" + field.kind + "\")" + optional
+  })
+  string.replace(
+    typed,
+    "import norman\n",
+    "import hotspur/resources\nimport norman\n"
+  ) +
+  "\n/// The fields of a " + string.lowercase(plurally.label(slug)) + ", as declared to the scaffold.\n/// They drive its forms, JSON payloads and API schema.\nresource() -> resources.Resource {\n  resources.Resource(\"" + plural + "\", \"" + base + "\", \"" + plurally.label(
+    slug
+  ) + "\", \"" + views + "\", [\n" + string.join(declared, ",\n") + "\n  ])\n}\n"
+}
+
+_controller(name: String, slug: String, plural: String, api: Bool) -> String {
+  let implementation = match api {
+    True -> "import hotspur as app\nimport hotspur/resources\n\nresource() -> resources.Api {\n  " + slug + ".resource().api()\n}\n\n/// The OpenAPI contract of an action, from the model's fields.\ncontract(action: String) -> app.Contract {\n  " + slug + ".resource().contract(action)\n}\n"
+    False -> "import hotspur/resources\n\nresource() -> resources.Resource {\n  " + slug + ".resource()\n}\n"
+  }
+  "//// HTTP actions for " + string.replace(plural, "_", " ") + ".\nmodule " + slug + "_controller\n\nimport " + name + "/models/" + slug + "\n" + implementation
+}
+
+_migration(table: String, fields: List(Field)) -> String {
+  let columns = list.map(fields, model_generator.column)
+  "CREATE TABLE \"" + table + "\" (\"id\" INTEGER PRIMARY KEY, " + string.join(
+    columns,
+    ", "
+  ) + ");\n"
+}
+
+// A sample value a form would submit for each field.
+_sample(field: Field) -> String {
+  match field.kind {
+    "int" -> "3"
+    "float" -> "2.5"
+    "bool" -> "true"
+    "date" -> "2026-01-31"
+    "text" -> "Some longer text."
+    _ -> "Sample " + string.replace(field.name, "_", " ")
+  }
+}
+
+_test(
+  name: String,
+  model: String,
+  slug: String,
+  plural: String,
+  migration: String,
+  fields: List(Field)
+) -> String {
+  let submitted = list.map(fields, fn(field: Field) {
+    "    #(\"" + field.name + "\", \"" + _sample(field) + "\")"
+  })
+  let required = list.filter(fields, fn(field: Field) {
+    !field.optional && field.kind != "bool"
+  })
+  let blank = match required {
+    [] -> ""
+    _ -> "\ntest \"a " + string.lowercase(plurally.label(slug)) + " needs its required fields\" {\n  let assert Error(errors) = " + slug + ".resource().from_form(form.Fields([]))\n  assert errors == [" + string.join(
+      list.map(required, fn(field: Field) {
+        "#(\"" + field.name + "\", \"can't be blank\")"
+      }),
+      ", "
+    ) + "]\n}\n"
+  }
+  "module " + slug + "_test\n\nimport hotspur/form\nimport " + name + "/models/" + slug + "\nimport pooka/file\nimport sqliter\nimport sqliter/value\n\n" +
+  "test \"" + string.replace(plural, "_", " ") + " are created, listed, changed and deleted\" {\n" +
+  "  let resource = " + slug + ".resource()\n" +
+  "  let assert Ok(schema) = file.read(\"" + migration + ".sql\")\n" +
+  "  let assert Ok(values) = resource.from_form(form.Fields([\n" + string.join(
+    submitted,
+    ",\n"
+  ) + "\n  ]))\n" +
+  "  let result = sqliter.with_connection(sqliter.Memory(), sqliter.defaults(), fn(db) {\n" +
+  "    let _ = sqliter.execute(db, schema, value.none())?\n" +
+  "    let created = resource.insert(db, values)?\n" +
+  "    let listed = resource.all(db)?\n" +
+  "    resource.change(db, created.id, values)?\n" +
+  "    let found = resource.find(db, created.id)?\n" +
+  "    resource.delete(db, created.id)?\n" +
+  "    let gone = resource.find(db, created.id)?\n" +
+  "    Ok(#(created, listed, found, gone))\n  })\n" +
+  "  let assert Ok(#(created, listed, found, gone)) = result\n" +
+  "  assert listed == [created]\n  assert found == Some(created)\n  assert gone == None\n}\n" + blank
+}
+
+// Scaffold pages extend the application layout and add their stylesheet.
+_document(plural: String, content: String) -> String {
+  "{% extends \"layouts/app.tuck.html\" %}\n{% block title %}{{ heading }}{% endblock %}\n{% block head %}<link rel=\"stylesheet\" href=\"/assets/css/" + plural + ".css\">{% endblock %}\n{% block content %}\n  <header><h1>{{ heading }}</h1></header>\n  <main>\n" + content + "  </main>\n{% endblock %}\n"
+}
+
+_index_view(fields: List(Field)) -> String {
+  let headers = list.map(fields, fn(field: Field) {
+    "<th>" + plurally.label(field.name) + "</th>"
+  })
+  let cells = list.index_map(fields, fn(field: Field, index) {
+    let shown = "{{ record.display." + field.name + " }}"
+    match index {
+      0 -> "<td><a href=\"{{ record.href }}\">" + shown + "</a></td>"
+      _ -> "<td>" + shown + "</td>"
+    }
+  })
+  "    <p><a href=\"{{ new_path }}\">New {{ label }}</a></p>\n    <table>\n      <thead><tr>" + string.join(
+    headers,
+    ""
+  ) + "</tr></thead>\n      <tbody>\n        {% for record in records %}\n        <tr>" + string.join(
+    cells,
+    ""
+  ) + "</tr>\n        {% else %}\n        <tr><td colspan=\"" + int.to_string(
+    list.length(fields)
+  ) + "\">Nothing here yet.</td></tr>\n        {% endfor %}\n      </tbody>\n    </table>\n"
+}
+
+_show_view(fields: List(Field)) -> String {
+  let rows = list.map(fields, fn(field: Field) {
+    "      <div><dt>" + plurally.label(field.name) + "</dt><dd>{{ display." + field.name + " }}</dd></div>\n"
+  })
+  "    <dl>\n" + string.join(rows, "") + "    </dl>\n    <p><a href=\"{{ edit_path }}\">Edit</a></p>\n    <form method=\"post\" action=\"{{ delete_path }}\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><button class=\"danger\">Delete</button></form>\n    <p><a href=\"{{ back_path }}\">Back</a></p>\n"
+}
+
+// Each view owns its markup while the partial renders one field.
+_form_view(plural: String, fields: List(Field)) -> String {
+  let inputs = list.map(fields, fn(field: Field) {
+    let required = match field.optional || field.kind == "bool" {
+      True -> "false"
+      False -> "true"
+    }
+    "      {% include \"" + plural + "/_field.tuck.html\" with name=\"" +
+    field.name + "\", label=\"" + plurally.label(field.name) + "\", kind=\"" +
+    field.kind + "\", required=" + required + ", value=values." + field.name +
+    ", error=errors." + field.name + " only %}\n"
+  })
+  "    {% if message != \"\" %}<p class=\"error\" role=\"alert\">{{ message }}</p>{% endif %}\n    <form method=\"post\" action=\"{{ target }}\">\n      <input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\">\n" + string.join(
+    inputs,
+    ""
+  ) + "      <button>Save</button>\n    </form>\n"
+}
+
+_field_partial() -> String {
+  "{% if kind == \"bool\" %}\n" +
+  "<label class=\"check\"><input type=\"checkbox\" name=\"{{ name }}\" value=\"true\"{% if value %} checked{% endif %}> {{ label }}</label>\n" +
+  "{% elif kind == \"text\" %}\n" +
+  "<label>{{ label }} <textarea name=\"{{ name }}\" rows=\"5\"{% if required %} required{% endif %}>{{ value }}</textarea></label>\n" +
+  "{% else %}\n" +
+  "<label>{{ label }} <input name=\"{{ name }}\"{% if kind == \"int\" %} type=\"number\" step=\"1\"{% elif kind == \"float\" %} type=\"number\" step=\"any\"{% elif kind == \"date\" %} type=\"date\"{% endif %}{% if required %} required{% endif %} value=\"{{ value }}\"></label>\n" +
+  "{% endif %}\n" +
+  "{% if error %}<p class=\"error\" role=\"alert\">{{ label }} {{ error }}</p>{% endif %}\n"
+}
+
+_styles() -> String {
+  ":root{color-scheme:light dark;font:16px/1.55 system-ui,sans-serif}\n" +
+  "body{max-width:48rem;margin:clamp(2rem,6vw,4rem) auto;padding:0 1rem}\n" +
+  "h1{margin:.2rem 0 1rem;line-height:1.15;overflow-wrap:anywhere}\n" +
+  "a{text-underline-offset:.18em}\n" +
+  "table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:.4rem .6rem .4rem 0;border-bottom:1px solid #8884;overflow-wrap:anywhere}\n" +
+  "dl div{margin:0 0 .75rem}dt{font-weight:650}dd{margin:0;white-space:pre-line;overflow-wrap:anywhere}\n" +
+  "form{margin:1rem 0}label{display:block;margin:0 0 .75rem}\n" +
+  "input,textarea{display:block;box-sizing:border-box;width:min(100%,28rem);margin:.35rem 0 0;padding:.4rem;font:inherit}\n" +
+  "label.check input{display:inline;width:auto;margin:0 .4rem 0 0}\n" +
+  "button{font:inherit;cursor:pointer}.error,.danger{font-weight:650}\n" +
+  ":focus-visible{outline:.15rem solid #d9531b;outline-offset:.15rem}\n"
+}

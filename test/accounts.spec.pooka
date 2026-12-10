@@ -1,0 +1,394 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module accounts_test
+
+import hotspur as app
+import hotspur/accounts
+import hotspur/auth
+import hotspur/cli/auth_generator
+import hotspur/session
+import keystone/password
+import pooka/bit_array
+import pooka/http
+import pooka/list
+import pooka/string
+import sqliter
+import sqliter/row
+import sqliter/value
+
+_db() -> sqliter.Connection {
+  let assert Ok(db) = sqliter.open(sqliter.Memory(), sqliter.defaults())
+  let assert Ok(_) = sqliter.execute_script(db, accounts.migration())
+  let assert Ok(_) = sqliter.execute_script(
+    db,
+    "CREATE TABLE outbox (email TEXT, link TEXT);"
+  )
+  db
+}
+
+_key() -> String {
+  string.repeat("k", 64)
+}
+
+_csrf() -> String {
+  string.repeat("AB", 32)
+}
+
+// A browser: it keeps the session cookie between requests.
+class Browser(handle: fn(http.Request) -> http.Response, cookie: String) {
+  send(method: http.Method, target: String, form: String) -> #(
+    http.Response,
+    Browser
+  ) {
+    let request = match string.split_once(target, "?") {
+      Some(#(path, query)) -> {
+        let assert Ok(pairs) = http.parse_query(query)
+        http.default_request().with_path(path).with_query(pairs)
+      }
+      None -> http.default_request().with_path(target)
+    }
+    let request = request.with_method(method).with_header(
+      "cookie",
+      "csrf=" + _csrf() + match cookie {
+        "" -> ""
+        found -> "; " + found
+      }
+    )
+    let request = match form {
+      "" -> request
+      _ -> request.with_header(
+        "content-type",
+        "application/x-www-form-urlencoded"
+      ).with_body(
+        bit_array.from_string(form + "&_csrf=" + _csrf())
+      )
+    }
+    let response = handle(request)
+    let next = match list.find(
+      http.header_values(response.headers, "set-cookie"),
+      fn(found) {
+        string.starts_with(found, "hotspur_session=")
+      }
+    ) {
+      Some(found) -> {
+        let assert [pair, ..] = string.split(found, ";")
+        pair
+      }
+      None -> cookie
+    }
+    #(response, Browser(handle, next))
+  }
+}
+
+_browser(db: sqliter.Connection) -> Browser {
+  let assert Ok(sessions) = session.server(
+    session.local(),
+    [_key()],
+    session.memory_store()
+  )
+  let built = accounts.setup(db, [_key()]).with_mailer(fn(email, link) {
+    let _ = sqliter.execute(
+      db,
+      "INSERT INTO outbox (email, link) VALUES (?, ?)",
+      value.Positional([value.Text(email), value.Text(link)])
+    )
+    Ok(Nil)
+  })
+  let routes = list.concat(
+    built.routes(),
+    [
+      app.get("/me", auth.required(fn(_) {
+        match built.current() {
+          Some(user) -> http.text(200, user.email)
+          None -> http.text(500, "no user")
+        }
+      }))
+    ]
+  )
+  Browser(
+    app.handler(
+      app.Application(
+        routes,
+        [sessions.middleware()],
+        [],
+        app.Environment.Test,
+        False
+      )
+    ),
+    ""
+  )
+}
+
+_text(response: http.Response) -> String {
+  let assert Ok(text) = response.text()
+  text
+}
+
+_sign_up(browser: Browser, email: String, secret: String) -> #(
+  http.Response,
+  Browser
+) {
+  browser.send(
+    http.Post(),
+    "/sign-up",
+    "email=" + email + "&password=" + secret + "&password_confirmation=" + secret
+  )
+}
+
+test "signing up makes an account, signs in and opens protected pages" {
+  let db = _db()
+  let #(page, browser) = _browser(db).send(http.Get(), "/sign-up", "")
+  assert page.status == 200
+  assert string.contains(_text(page), "Create an account")
+  let #(made, browser) = _sign_up(
+    browser,
+    "Ada%40Example.com",
+    "analytical+engine"
+  )
+  assert made.status == 303
+  assert made.header("location") == Some("/")
+  let #(me, _) = browser.send(http.Get(), "/me", "")
+  assert _text(me) == "ada@example.com"
+  let assert Ok([found]) = sqliter.query(
+    db,
+    "SELECT password_digest FROM users",
+    value.none()
+  )
+  let assert Ok(digest) = row.text(found, 0)
+  assert string.starts_with(digest, "$pbkdf2-sha256$600000$")
+  assert password.verify("analytical engine", digest)
+}
+
+test "a protected page sends strangers to sign in and back again" {
+  let db = _db()
+  let #(_, owner) = _sign_up(
+    _browser(db),
+    "ada%40example.com",
+    "analytical+engine"
+  )
+  let _ = owner
+  let #(away, browser) = _browser(db).send(http.Get(), "/me", "")
+  assert away.status == 303
+  assert away.header("location") == Some("/sign-in?return_to=%2Fme")
+  let #(form, browser) = browser.send(
+    http.Get(),
+    "/sign-in?return_to=%2Fme",
+    ""
+  )
+  assert string.contains(_text(form), "action=\"/sign-in?return_to=%2Fme\"")
+  let #(back, browser) = browser.send(
+    http.Post(),
+    "/sign-in?return_to=%2Fme",
+    "email=ADA%40example.com&password=analytical+engine"
+  )
+  assert back.header("location") == Some("/me")
+  let #(me, browser) = browser.send(http.Get(), "/me", "")
+  assert _text(me) == "ada@example.com"
+  let #(out, browser) = browser.send(http.Post(), "/sign-out", "go=1")
+  assert out.header("location") == Some("/sign-in")
+  let #(again, _) = browser.send(http.Get(), "/me", "")
+  assert again.status == 303
+}
+
+test "return_to never leaves the site" {
+  assert auth.local_path("/books?page=2")
+  assert !auth.local_path("//evil.example")
+  assert !auth.local_path("https://evil.example")
+  assert !auth.local_path("/\\evil.example")
+  assert !auth.local_path("/\tevil")
+  assert !auth.local_path("")
+  let db = _db()
+  let #(_, browser) = _sign_up(
+    _browser(db),
+    "ada%40example.com",
+    "analytical+engine"
+  )
+  let #(_, browser) = browser.send(http.Post(), "/sign-out", "go=1")
+  let #(signed, _) = browser.send(
+    http.Post(),
+    "/sign-in?return_to=%2F%2Fevil.example",
+    "email=ada%40example.com&password=analytical+engine"
+  )
+  assert signed.header("location") == Some("/")
+}
+
+test "sign-up refuses bad addresses, short or mismatched passwords and duplicates" {
+  let db = _db()
+  let browser = _browser(db)
+  let #(bad, _) = _sign_up(browser, "not-an-email", "analytical+engine")
+  assert bad.status == 422
+  assert string.contains(_text(bad), "valid email")
+  let #(short, _) = _sign_up(browser, "ada%40example.com", "short")
+  assert short.status == 422
+  assert string.contains(_text(short), "at least 12")
+  let #(differ, _) = browser.send(
+    http.Post(),
+    "/sign-up",
+    "email=ada%40example.com&password=analytical+engine&password_confirmation=analytical+engines"
+  )
+  assert string.contains(_text(differ), "differ")
+  let #(_, _) = _sign_up(browser, "ada%40example.com", "analytical+engine")
+  let #(twice, _) = _sign_up(browser, "ADA%40example.com", "another+long+one")
+  assert twice.status == 422
+  assert string.contains(_text(twice), "already has an account")
+  // What was typed comes back escaped.
+  let #(escaped, _) = _sign_up(browser, "%3Cb%3E%40x.io", "short")
+  assert string.contains(_text(escaped), "value=\"&lt;b&gt;@x.io\"")
+}
+
+test "wrong passwords and unknown addresses get the same answer, then a pause" {
+  let db = _db()
+  let #(_, _) = _sign_up(_browser(db), "ada%40example.com", "analytical+engine")
+  let browser = _browser(db)
+  let #(wrong, _) = browser.send(
+    http.Post(),
+    "/sign-in",
+    "email=ada%40example.com&password=difference+engine"
+  )
+  let #(nobody, _) = browser.send(
+    http.Post(),
+    "/sign-in",
+    "email=bob%40example.com&password=difference+engine"
+  )
+  assert wrong.status == 422
+  assert nobody.status == 422
+  assert string.contains(_text(wrong), "do not match")
+  assert string.contains(_text(nobody), "do not match")
+  list.each(list.range(0, 9), fn(_) {
+    let _ = browser.send(
+      http.Post(),
+      "/sign-in",
+      "email=ada%40example.com&password=difference+engine"
+    )
+    Nil
+  })
+  // Even the right password waits now.
+  let #(paused, _) = browser.send(
+    http.Post(),
+    "/sign-in",
+    "email=ada%40example.com&password=analytical+engine"
+  )
+  assert paused.status == 429
+  assert paused.header("retry-after") == Some("900")
+  // Another address is not affected.
+  let #(other, _) = browser.send(
+    http.Post(),
+    "/sign-in",
+    "email=bob%40example.com&password=x"
+  )
+  assert other.status == 422
+}
+
+test "a reset link sets a new password once, and the old password stops working" {
+  let db = _db()
+  let #(_, _) = _sign_up(_browser(db), "ada%40example.com", "analytical+engine")
+  let browser = _browser(db)
+  let #(sent, browser) = browser.send(
+    http.Post(),
+    "/password/forgot",
+    "email=ada%40example.com"
+  )
+  let #(unknown, browser) = browser.send(
+    http.Post(),
+    "/password/forgot",
+    "email=bob%40example.com"
+  )
+  // The page does not say who has an account.
+  assert sent.status == 200 && unknown.status == 200
+  assert string.contains(_text(unknown), "If bob@example.com has an account")
+  let assert Ok([found]) = sqliter.query(
+    db,
+    "SELECT email, link FROM outbox",
+    value.none()
+  )
+  let assert Ok(link) = row.text(found, 1)
+  assert row.text(found, 0) == Ok("ada@example.com")
+  let assert Some(#(_, target)) = string.split_once(link, "localhost")
+  let #(form, browser) = browser.send(http.Get(), target, "")
+  assert form.status == 200
+  assert form.header("referrer-policy") == Some("same-origin")
+  let assert Some(#(_, query)) = string.split_once(target, "token=")
+  let #(saved, browser) = browser.send(
+    http.Post(),
+    "/password/reset",
+    "token=" + query + "&password=difference+engine&password_confirmation=difference+engine"
+  )
+  assert saved.status == 303
+  let #(me, _) = browser.send(http.Get(), "/me", "")
+  assert _text(me) == "ada@example.com"
+  // Used once: the link is dead.
+  let #(again, _) = _browser(db).send(http.Get(), target, "")
+  assert again.status == 410
+  let fresh = _browser(db)
+  let #(old, _) = fresh.send(
+    http.Post(),
+    "/sign-in",
+    "email=ada%40example.com&password=analytical+engine"
+  )
+  assert old.status == 422
+  let #(changed, _) = fresh.send(
+    http.Post(),
+    "/sign-in",
+    "email=ada%40example.com&password=difference+engine"
+  )
+  assert changed.status == 303
+}
+
+test "a forged or mangled reset link is refused" {
+  let db = _db()
+  let #(_, _) = _sign_up(_browser(db), "ada%40example.com", "analytical+engine")
+  let #(forged, _) = _browser(db).send(
+    http.Get(),
+    "/password/reset?token=v1.MQ.99999999999.AAAA",
+    ""
+  )
+  assert forged.status == 410
+  let #(empty, _) = _browser(db).send(http.Get(), "/password/reset", "")
+  assert empty.status == 410
+}
+
+test "sign-up can be closed" {
+  let db = _db()
+  let routes = accounts.setup(db, [_key()]).closed().routes()
+  let response = app.dispatch(
+    routes,
+    app.Environment.Test,
+    http.default_request().with_path("/sign-up")
+  )
+  assert response.status == 404
+  let page = app.dispatch(
+    routes,
+    app.Environment.Test,
+    http.default_request().with_path("/sign-in")
+  )
+  assert !string.contains(_text(page), "/sign-up")
+}
+
+test "the installer wires accounts into the starter's application" {
+  let starter = "module application\n\nimport hotspur as server\nimport hotspur/app\nimport pooka/json.{JString}\nimport shop/routes\n\nconfigure(environment: server.Environment) -> app.Configuration {\n  let shared = server.ViewData(fn(_request) {\n    [#(\"app_name\", JString(\"shop\"))]\n  })\n  app.Ready(server.Application(routes.all(), [shared], [], environment, True))\n}\n"
+  let assert Some(wired) = auth_generator.wire(starter)
+  assert string.contains(
+    wired,
+    "import hotspur/app\nimport hotspur/accounts\nimport hotspur/session\nimport pooka/list\n"
+  )
+  assert string.contains(wired, "  app.SQLite(fn(db) {\n")
+  assert string.contains(wired, "    let users = accounts.setup(db, keys)\n")
+  assert string.contains(wired, "list.concat(routes.all(), users.routes())")
+  assert string.contains(wired, "[shared, sessions.middleware()]")
+  assert !string.contains(wired, "app.Ready")
+  assert auth_generator.wire("module application\n") == None
+}
+
+test "the installer also wires an application the admin installer changed" {
+  let mounted = "module application\n\nimport hotspur as server\nimport backoffice\nimport hotspur/app\nimport shop/admin_panel\nimport shop/routes\n\nconfigure(environment: server.Environment) -> app.Configuration {\n  let shared = server.ViewData(fn(_request) { [] })\n  // The admin panel at /admin, on when ADMIN_PASSWORD is set.\n  app.SQLite(fn(db) {\n    backoffice.mount(\n      server.Application(routes.all(), [shared], [], environment, True),\n      admin_panel.panel(db)\n    )\n  })\n}\n"
+  let assert Some(wired) = auth_generator.wire(mounted)
+  assert string.contains(
+    wired,
+    "  app.SQLite(fn(db) {\n    // Sessions signed with SECRET_KEY_BASE"
+  )
+  assert string.contains(
+    wired,
+    "backoffice.mount(\n      server.Application(\n        list.concat(routes.all(), users.routes()),"
+  )
+  assert string.contains(wired, "admin_panel.panel(db)")
+}

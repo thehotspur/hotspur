@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module regions_test
+
+import hotspur as app
+import hotspur/channel
+import hotspur/regions
+import pooka/http
+import pooka/otp
+
+test "operations encode as the browser reads them" {
+  assert regions.encode([
+    regions.prepend("feed", "<li id=\"r-1\">Owl</li>"),
+    regions.remove("empty")
+  ]) ==
+  "[{\"action\":\"prepend\",\"region\":\"feed\",\"html\":\"<li id=\\\"r-1\\\">Owl</li>\"},{\"action\":\"remove\",\"region\":\"empty\",\"html\":\"\"}]"
+  assert regions.encode([]) == "[]"
+}
+
+test "a form can answer with operations" {
+  let response = regions.respond([regions.update("count", "3")])
+  assert response.status == 200
+  assert response.header("content-type") == Some(
+    "application/vnd.hotspur.regions+json"
+  )
+  assert response.header("cache-control") == Some("no-store")
+  assert response.text() == Ok(
+    "[{\"action\":\"update\",\"region\":\"count\",\"html\":\"3\"}]"
+  )
+}
+
+test "broadcasts reach listeners under the regions event" {
+  let heard: otp.Subject(#(String, String)) = otp.new_subject()
+  let ready: otp.Subject(Nil) = otp.new_subject()
+  let _ = otp.spawn(fn() {
+    channel.subscribe("feed")
+    otp.send(ready, Nil)
+    match channel.next(2000) {
+      Some(message) -> otp.send(heard, #(message.event, message.data))
+      None -> otp.send(heard, #("silence", ""))
+    }
+  })
+  let assert Some(Nil) = otp.receive(ready, 2000)
+  assert regions.broadcast("feed", [regions.append("feed", "<li>x</li>")]) == 1
+  assert otp.receive(heard, 2000) == Some(
+    #(
+      "hotspur:regions",
+      "[{\"action\":\"append\",\"region\":\"feed\",\"html\":\"<li>x</li>\"}]"
+    )
+  )
+  let route = regions.stream("/feed/updates", fn(_) { Ok(["feed"]) })
+  assert route.event_stream() != None
+  assert app.dispatch(
+    [route],
+    app.Environment.Test,
+    http.default_request().with_path("/feed/updates")
+  ).status == 406
+}

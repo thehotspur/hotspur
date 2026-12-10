@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module security_test
+
+import envolve
+import hotspur as app
+import hotspur/config
+import hotspur/form
+import hotspur/security
+import pooka/http
+import pooka/string
+import tome
+
+_behind_proxy() -> http.Request {
+  http.default_request().with_path("/books").with_header(
+    "host",
+    "127.0.0.1:4000"
+  ).with_header(
+    "x-forwarded-proto",
+    "https, http"
+  ).with_header("x-forwarded-host", "shop.example")
+}
+
+test "forwarded headers count only when a proxy is trusted" {
+  let request = _behind_proxy()
+  security.trust_proxy(False)
+  assert security.forwarded(request).scheme == request.scheme
+  security.trust_proxy(True)
+  let seen = security.forwarded(request)
+  assert seen.scheme == "https"
+  assert seen.host == "shop.example"
+  assert seen.port == None
+  assert seen.url() == "https://shop.example/books"
+  security.trust_proxy(False)
+}
+
+test "only plain schemes and hosts are taken from a proxy" {
+  let base = http.default_request()
+  let odd = security.from_proxy(
+    base.with_header("x-forwarded-proto", "javascript").with_header(
+      "x-forwarded-host",
+      "evil.example/path"
+    )
+  )
+  assert odd.scheme == base.scheme
+  assert odd.host == base.host
+  let ported = security.from_proxy(
+    base.with_header("x-forwarded-host", "shop.example:8443")
+  )
+  assert ported.host == "shop.example"
+  assert ported.port == Some(8443)
+  let six = security.from_proxy(
+    base.with_header("x-forwarded-host", "[::1]:9000")
+  )
+  assert six.host == "[::1]"
+  assert six.port == Some(9000)
+}
+
+test "behind a trusted proxy, an https form passes its same-origin check" {
+  let token = string.repeat("AB", 32)
+  let posted = security.from_proxy(_behind_proxy()).with_header(
+    "cookie",
+    "__Host-csrf=" + token
+  ).with_header("origin", "https://shop.example")
+  assert form.allowed(posted, form.Fields([#("_csrf", token)]))
+}
+
+test "every response carries the security headers, HSTS only on production https" {
+  let respond = fn(environment: app.Environment) {
+    app.handler(
+      app.Application(
+        [app.get("/", fn(_) {
+          http.text(200, "ok").with_header("x-frame-options", "DENY")
+        })],
+        [],
+        [],
+        environment,
+        False
+      )
+    )
+  }
+  let plain = respond(app.Environment.Production)(http.default_request())
+  assert plain.header("x-content-type-options") == Some("nosniff")
+  assert plain.header("referrer-policy") == Some(
+    "strict-origin-when-cross-origin"
+  )
+  // The app's own value wins.
+  assert plain.header("x-frame-options") == Some("DENY")
+  assert plain.header("strict-transport-security") == None
+  let secure = http.Request(
+    http.Get(),
+    "https",
+    "shop.example",
+    None,
+    "/",
+    None,
+    [],
+    <<>>
+  )
+  let hsts = respond(app.Environment.Production)(secure)
+  assert hsts.header("strict-transport-security") == Some(
+    "max-age=31536000; includeSubDomains"
+  )
+  assert respond(app.Environment.Development)(secure).header(
+    "strict-transport-security"
+  ) == None
+  let missing = respond(app.Environment.Production)(
+    http.default_request().with_path("/nowhere")
+  )
+  assert missing.header("x-content-type-options") == Some("nosniff")
+}
+
+test "trust_proxy is read from [server]" {
+  let read = fn(toml: String) {
+    let assert Ok(parsed) = tome.parse(
+      "[database]\npath = \"x.sqlite3\"\n" + toml
+    )
+    config.from(
+      "production",
+      parsed,
+      envolve.Source([]),
+      "config/production.toml"
+    )
+  }
+  let assert Ok(off) = read("")
+  assert !off.server.trust_proxy
+  let assert Ok(on) = read("[server]\ntrust_proxy = true")
+  assert on.server.trust_proxy
+  let assert Error(message) = read("[server]\ntrust_proxy = \"yes\"")
+  assert string.contains(message, "trust_proxy must be true or false")
+}

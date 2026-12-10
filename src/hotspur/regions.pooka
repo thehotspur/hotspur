@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Region updates pushed to ordinary pages, without a live view process.
+////
+//// An operation names a region (`data-hotspur-region="name"`) and says
+//// what to do with it:
+////
+//// | Operation | Effect |
+//// | --- | --- |
+//// | `replace(name, html)` | the region becomes `html` |
+//// | `update(name, html)` | the region's content becomes `html` |
+//// | `append(name, html)` | `html` goes at the end of the region |
+//// | `prepend(name, html)` | `html` goes at the start of the region |
+//// | `remove(name)` | the region goes |
+////
+//// An appended or prepended element whose `id` is already in the region
+//// replaces it, so sending an item twice shows it once.
+////
+//// Operations reach browsers two ways:
+////
+//// - **Broadcast:** `broadcast(topic, ops)` publishes them on a channel
+////   topic. A page listens with an element carrying
+////   `data-hotspur-stream="/path"`, served by `stream(path, topics)`.
+//// - **As a form's answer:** `respond(ops)` answers with the operations
+////   instead of a page. Send it only when `navigation.requested(request)`
+////   is true; otherwise redirect as usual, so the form still works
+////   without JavaScript.
+////
+//// ```pooka
+//// module main
+////
+//// import hotspur/channel
+//// import hotspur/regions
+////
+//// main() {
+////   channel.subscribe("reports")
+////   let item = "<li>Quarterly report</li>"
+////   assert regions.broadcast("reports", [regions.prepend("feed", item)]) == 1
+//// }
+//// ```
+////
+//// The page needs Hotspur's script (`navigation.script_tag()`). The HTML
+//// is inserted as given, so render it with the same escaping as any page.
+
+module regions
+
+import hotspur as app
+import hotspur/channel
+import pooka/http
+import pooka/json.{JArray, JObject, JString}
+import pooka/list
+
+/// The media type of an answer made of operations.
+media_type() -> String {
+  "application/vnd.hotspur.regions+json"
+}
+
+/// The event name operations travel under on a channel topic.
+event_name() -> String {
+  "hotspur:regions"
+}
+
+/// One change to the regions named `region`.
+class Op(action: String, region: String, html: String) {
+  to_json() -> json.Json {
+    JObject(
+      [
+        #("action", JString(action)),
+        #("region", JString(region)),
+        #("html", JString(html))
+      ]
+    )
+  }
+}
+
+/// Replace the region, element and all, with `html`.
+replace(region: String, html: String) -> Op {
+  Op("replace", region, html)
+}
+
+/// Replace the region's contents with `html`.
+update(region: String, html: String) -> Op {
+  Op("update", region, html)
+}
+
+/// Add `html` at the end of the region.
+append(region: String, html: String) -> Op {
+  Op("append", region, html)
+}
+
+/// Add `html` at the start of the region.
+prepend(region: String, html: String) -> Op {
+  Op("prepend", region, html)
+}
+
+/// Remove the region from the page.
+remove(region: String) -> Op {
+  Op("remove", region, "")
+}
+
+/// Operations as the browser reads them.
+encode(ops: List(Op)) -> String {
+  json.encode(JArray(list.map(ops, fn(op: Op) { op.to_json() })))
+}
+
+/// Answer a request with operations instead of a page.
+respond(ops: List(Op)) -> http.Response {
+  http.response(200).with_body(<<encode(ops):utf8>>).with_header(
+    "content-type",
+    media_type()
+  ).with_header("cache-control", "no-store")
+}
+
+/// Send operations to every page listening on `topic`, and return how many
+/// listeners there were.
+broadcast(topic: String, ops: List(Op)) -> Int {
+  channel.publish(topic, event_name(), encode(ops))
+}
+
+/// A route that streams the operations broadcast on the topics `topics`
+/// allows. Pages listen with `data-hotspur-stream="<path>"`.
+stream(
+  path: String,
+  topics: fn(http.Request) -> Result(List(String), http.Response)
+) -> app.Route {
+  channel.events(path, topics)
+}

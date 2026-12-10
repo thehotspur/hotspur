@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module navigation_test
+
+import hotspur as app
+import hotspur/live_reload
+import hotspur/navigation
+import pooka/http
+import pooka/string
+
+_routes() -> List(app.Route) {
+  [
+    app.get("/books", fn(_) { http.html(200, "<p>books</p>") }),
+    app.get("/data", fn(_) { http.json(200, "[]") }),
+    app.get("/cached", fn(_) {
+      http.html(200, "<p>x</p>").with_header("vary", "accept-language")
+    })
+  ]
+}
+
+_get(path: String) -> http.Response {
+  app.handler(app.Application(_routes(), [], [], app.Environment.Test, False))(
+    http.default_request().with_path(path)
+  )
+}
+
+test "Hotspur serves the navigation script in every environment" {
+  let response = app.dispatch(
+    [],
+    app.Environment.Production,
+    http.default_request().with_path(navigation.path())
+  )
+  assert response.status == 200
+  assert response.header("content-type") == Some(
+    "text/javascript; charset=utf-8"
+  )
+  let assert Ok(script) = response.text()
+  assert string.contains(script, "hotspur-region")
+  assert navigation.script_tag() == "<script src=\"/__hotspur/hotspur.js\" defer></script>"
+}
+
+test "HTML answers vary by the region asked for, and nothing else changes" {
+  assert _get("/books").header("vary") == Some("hotspur-region")
+  assert _get("/data").header("vary") == None
+  assert _get("/cached").header("vary") == Some(
+    "accept-language, hotspur-region"
+  )
+}
+
+test "controllers can tell what the client asked for" {
+  let plain = http.default_request()
+  assert !navigation.requested(plain)
+  assert navigation.region(plain) == None
+  let asked = plain.with_header("hotspur-navigate", "1").with_header(
+    "hotspur-region",
+    "books"
+  )
+  assert navigation.requested(asked)
+  assert navigation.region(asked) == Some("books")
+  assert navigation.region(plain.with_header("hotspur-region", "")) == None
+}
+
+test "the reload script survives page swaps" {
+  assert string.starts_with(live_reload.script(), "<script data-hotspur-once>")
+}

@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// How much a request may ask of the server, beyond what Whiplash already
+//// refuses while reading it.
+////
+//// Whiplash rejects a body over `max_body` (413, before reading it when the
+//// length is declared), a request slower than `request_timeout` (408) and
+//// connections beyond `max_connections`. Hotspur adds the limits that need
+//// the application: how many handlers run at once (`max_requests`), how
+//// long one may run (`handler_timeout`), and smaller body limits for
+//// particular routes. Its refusals use the app's error pages, or problem
+//// details for JSON clients. Ushers counts and times the handlers.
+
+module budget
+
+import hotspur/config.{Limits}
+import hotspur/diagnostics
+import hiccup
+import hotspur/view
+import loggit
+import pooka/http
+import pooka/int
+import pooka/otp/atomics
+import ushers
+
+/// Apply the application-level limits to every request `handle` serves.
+/// `html` is False for an API app, whose refusals are always JSON. Ushers
+/// does the counting and the timing.
+guard(
+  limits: Limits,
+  html: Bool,
+  handle: fn(http.Request) -> http.Response
+) -> fn(http.Request) -> http.Response {
+  let settings =
+  ushers.limits()
+  |> ushers.with_max_requests(limits.max_requests)
+  |> ushers.with_handler_timeout(limits.handler_timeout)
+  |> ushers.with_refusal(fn(request, refused) {
+    _refused(request, html, refused)
+  })
+  ushers.guard(settings, handle)
+}
+
+/// Run `work` unless `maximum` are already running under `counter`, and
+/// always count it out again. `None` means it was refused.
+admit(counter: atomics.Counter, maximum: Int, work: fn() -> a) -> Option(a) {
+  ushers.admit(counter, maximum, work)
+}
+
+_refused(request: http.Request, html: Bool, refused: ushers.Refusal) -> http.Response {
+  match refused {
+    ushers.Busy(maximum) -> {
+      warn(
+        "Hotspur is busy: " + int.to_string(maximum) + " requests already running",
+        request
+      )
+      refuse(request, html, 503, "The server is busy. Try again in a moment.")
+        .with_header("retry-after", "1")
+    }
+    ushers.TooSlow(milliseconds) -> {
+      loggit.log(
+        loggit.Level.Warning,
+        "Hotspur stopped a handler after " + int.to_string(milliseconds) + " ms",
+        [
+          #("method", http.method_to_string(request.method)),
+          #("path", request.path),
+        ]
+      )
+      refuse(
+        request,
+        html,
+        503,
+        "The request took longer than " + int.to_string(milliseconds) + " ms."
+      )
+    }
+    ushers.TooLarge(bytes) -> refuse(
+      request,
+      html,
+      413,
+      "The request body is larger than " + int.to_string(bytes) + " bytes."
+    )
+  }
+}
+
+/// Log a refusal caused by a server-wide limit, with the request's path.
+warn(message: String, request: http.Request) -> Nil {
+  loggit.log(loggit.Level.Warning, message, [#("path", request.path)])
+}
+
+/// Whether a request's body fits in `bytes`: its declared length first,
+/// then what arrived.
+body_within(request: http.Request, bytes: Int) -> Bool {
+  ushers.body_within(request, bytes)
+}
+
+/// A refusal in the shape the client expects: problem details for JSON
+/// clients and API apps, the app's error page otherwise.
+refuse(request: http.Request, html: Bool, status: Int, detail: String) -> http.Response {
+  match html && !diagnostics.json_request(request) {
+    True -> view.error_page(status)
+    False -> hiccup.respond(status, detail)
+  }
+}

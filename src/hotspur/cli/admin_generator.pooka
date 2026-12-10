@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// `hotspur admin install` and `hotspur admin resource TABLE`.
+////
+//// Install writes `src/<app>/admin_panel.pooka` with every table of the
+//// development database registered, adds `ADMIN_USER` and a generated
+//// `ADMIN_PASSWORD` to `.env`, and mounts the panel in
+//// `application.pooka` when that file still has the starter's shape.
+//// Otherwise it prints the two lines to add. The panel stays off wherever
+//// `ADMIN_PASSWORD` is not set, so production keeps it closed until a
+//// password is set there on purpose.
+
+module admin_generator
+
+import hotspur/config
+import hotspur/development
+import pooka/file
+import pooka/list
+import pooka/result
+import pooka/string
+import sqliter
+import sqliter/row
+import sqliter/value
+import tome
+
+/// Install the panel and return what to tell the person running it.
+install() -> Result(List(String), String) {
+  let name = _name()?
+  let panel = "src/" + name + "/admin_panel.pooka"
+  let _ = match file.exists(panel) {
+    Ok(True) -> Error(
+      panel + " already exists. Add tables with: hotspur admin resource TABLE"
+    )
+    _ -> Ok(Nil)
+  }?
+  let tables = _tables()
+  let _ = _write(panel, panel_source(name, tables))?
+  let password = _password()?
+  let wired = _mount(name)?
+  Ok(
+    list.flatten(
+      [
+        ["Created " + panel + match tables {
+          [] -> " (no tables yet: run hotspur db migrate, then hotspur admin resource TABLE)"
+          found -> " with " + string.join(found, ", ")
+        }],
+        match password {
+          Some(secret) -> [
+            "Added ADMIN_USER=admin and ADMIN_PASSWORD to .env. Sign in at /admin with: admin / " + secret
+          ]
+          None -> ["Kept the ADMIN_PASSWORD already in .env"]
+        },
+        wired,
+        _needs_spurs(),
+        [
+          "In production the panel stays off until ADMIN_PASSWORD is set in the server's environment."
+        ]
+      ]
+    )
+  )
+}
+
+/// Register `table` in the installed panel.
+resource(table: String) -> Result(String, String) {
+  let _ = match _identifier(table) {
+    True -> Ok(Nil)
+    False -> Error("A table name has letters, digits and underscores only")
+  }?
+  let name = _name()?
+  let panel = "src/" + name + "/admin_panel.pooka"
+  let source = result.map_error(file.read(panel), fn(_) {
+    "No admin panel yet. Run: hotspur admin install"
+  })?
+  let line = "      sqlite.table(db, \"" + table + "\"),\n"
+  let marker = "      // hotspur:admin\n"
+  match #(string.contains(source, line), string.contains(source, marker)) {
+    #(True, _) -> Error(table + " is already registered in " + panel)
+    #(_, False) -> Error(
+      panel + " has no // hotspur:admin marker; add the table by hand"
+    )
+    _ -> {
+      let _ = _write(panel, string.replace(source, marker, line + marker))?
+      Ok("Registered " + table + " in " + panel)
+    }
+  }
+}
+
+/// The generated panel module.
+panel_source(name: String, tables: List(String)) -> String {
+  let registered = string.join(
+    list.map(tables, fn(table) {
+      "      sqlite.table(db, \"" + table + "\"),\n"
+    }),
+    ""
+  )
+  "//// The admin panel at /admin. It turns on when ADMIN_PASSWORD is set in the\n//// environment or .env, and stays off otherwise.\n////\n//// Register another table with: hotspur admin resource TABLE. Adjust one\n//// with configure, limit what it allows with only, or decide per user with\n//// with_policy:\n////\n////     sqlite.table(db, \"books\").configure(\"status\", fn(field) { field.one_of([\"draft\", \"live\"]) })\n////     sqlite.table(db, \"payments\").only([backoffice.Action.View, backoffice.Action.Export])\nmodule admin_panel\n\nimport backoffice\nimport backoffice/sqlite\nimport sqliter\n\npanel(db: sqliter.Session) -> backoffice.Admin {\n  backoffice.Admin(\n    \"/admin\",\n    \"" + names_title(
+    name
+  ) + " admin\",\n    [\n" + registered + "      // hotspur:admin\n    ]\n  )\n}\n"
+}
+
+/// `book_shop` as `Book shop`.
+names_title(name: String) -> String {
+  let words = string.replace(name, "_", " ")
+  string.uppercase(string.slice(words, 0, 1)) + string.drop_start(words, 1)
+}
+
+// The panel comes from the backoffice spur. Say so when the app does not
+// depend on it yet.
+_needs_spurs() -> List(String) {
+  match file.read("pooka.toml") {
+    Ok(source) -> match string.contains(source, "\nbackoffice =") {
+      True -> []
+      False -> [
+        "Add the backoffice spur, which provides the panel: hotspur add spur backoffice",
+      ]
+    }
+    Error(_) -> []
+  }
+}
+
+_name() -> Result(String, String) {
+  let source = result.map_error(file.read("pooka.toml"), fn(_) {
+    "Run this in a Hotspur project, where pooka.toml is"
+  })?
+  match tome.parse(source) {
+    Ok(parsed) -> match tome.get(parsed, "name") {
+      Some(tome.TString(found)) -> Ok(found)
+      _ -> Error("pooka.toml has no name")
+    }
+    Error(_) -> Error("pooka.toml is not valid TOML")
+  }
+}
+
+// The development database's own tables, if it exists yet.
+_tables() -> List(String) {
+  match development.settings() {
+    Error(_) -> []
+    Ok(settings) -> {
+      let defaults = sqliter.defaults()
+      let options = sqliter.Options(
+        sqliter.Mode.ReadOnly,
+        defaults.busy_timeout_ms,
+        defaults.foreign_keys
+      )
+      let found = sqliter.with_connection(
+        sqliter.File(settings.database),
+        options,
+        fn(db) {
+          sqliter.query(
+            db,
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('hotspur_migrations', 'cookiejar_sessions', 'chore_jobs', 'mailbag_preview', 'mishap_groups', 'mishap_occurrences') ORDER BY name",
+            value.none()
+          )
+        }
+      )
+      match found {
+        Ok(rows) -> list.filter_map(rows, fn(found) {
+          match row.text(found, 0) {
+            Ok(table) if _identifier(table) -> Some(table)
+            _ -> None
+          }
+        })
+        Error(_) -> []
+      }
+    }
+  }
+}
+
+// Add the account to .env, once.
+_password() -> Result(Option(String), String) {
+  let existing = match file.read(".env") {
+    Ok(text) -> text
+    Error(_) -> ""
+  }
+  let has = list.any(string.split(existing, "\n"), fn(line) {
+    string.starts_with(string.trim(line), "ADMIN_PASSWORD=")
+  })
+  match has {
+    True -> Ok(None)
+    False -> {
+      let secret = string.slice(config.generate_secret(), 0, 32)
+      let separator = match existing == "" || string.ends_with(existing, "\n") {
+        True -> ""
+        False -> "\n"
+      }
+      let addition = separator + "\n# The admin panel's account, for development. Production sets its own.\nADMIN_USER=admin\nADMIN_PASSWORD=" + secret + "\n"
+      let _ = _write(".env", existing + addition)?
+      Ok(Some(secret))
+    }
+  }
+}
+
+// Mount the panel when application.pooka still has the starter's shape.
+_mount(name: String) -> Result(List(String), String) {
+  let path = "src/" + name + "/application.pooka"
+  let by_hand = [
+    "Mount it in " + path + ": import backoffice and " + name + "/admin_panel, then wrap the application as",
+    "  backoffice.mount(application, admin_panel.panel(db))",
+    "using the database session from app.SQLite(fn(db) { ... })."
+  ]
+  match file.read(path) {
+    Error(_) -> Ok(by_hand)
+    Ok(source) -> {
+      let opening = "  app.Ready(server.Application("
+      match string.split(source, opening) {
+        [before, after] -> match string.split_once(after, "\n") {
+          Some(#(rest, tail)) if string.ends_with(rest, ")") -> {
+            // `rest` is the arguments and closing parentheses of the call.
+            let call = "server.Application(" + string.drop_end(rest, 1)
+            let mounted = "  // The admin panel at /admin, on when ADMIN_PASSWORD is set.\n  app.SQLite(fn(db) {\n    backoffice.mount(\n      " + call + ",\n      admin_panel.panel(db)\n    )\n  })"
+            let updated = string.replace(
+              before,
+              "import hotspur/app\n",
+              "import backoffice\nimport hotspur/app\n"
+            ) + mounted + "\n" + tail
+            let updated = string.replace(
+              updated,
+              "import " + name + "/routes\n",
+              "import " + name + "/admin_panel\nimport " + name + "/routes\n"
+            )
+            let _ = _write(path, updated)?
+            Ok([
+              "Mounted the panel in " + path + ". The app now opens the development database: run hotspur db migrate first if it does not exist."
+            ])
+          }
+          _ -> Ok(by_hand)
+        }
+        _ -> Ok(by_hand)
+      }
+    }
+  }
+}
+
+_identifier(text: String) -> Bool {
+  text != "" && list.all(string.to_list(text), fn(c) {
+    c == 95 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122
+  })
+}
+
+_write(path: String, text: String) -> Result(Nil, String) {
+  result.map_error(file.write(path, text), fn(_) { "Could not write " + path })
+}

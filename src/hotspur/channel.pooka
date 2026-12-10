@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Topics that push messages to browsers as they happen.
+////
+//// Any process can `publish` to a topic; every subscriber receives it.
+//// Two kinds of route subscribe for a browser:
+////
+//// - `events(path, topics)` streams server-sent events: one-way, plain
+////   HTTP, reconnects on its own. Each message arrives as an event named
+////   after its `event`, with `data` as its data.
+//// - `socket(path, Socket(join, receive))` opens a WebSocket: messages go
+////   both ways. Published messages arrive as JSON,
+////   `{"topic":…,"event":…,"data":…}`, and each text the browser sends is
+////   handed to `receive`, whose replies go back to that browser alone.
+////
+//// ```pooka
+//// module main
+////
+//// import hotspur/channel
+////
+//// main() {
+////   let _route = channel.events("/updates", fn(_request) { Ok(["reports"]) })
+////   channel.subscribe("reports")
+////   // Elsewhere, after a report changes:
+////   assert channel.publish("reports", "changed", "17") == 1
+//// }
+//// ```
+////
+//// These routes are served before middleware runs. `topics` and `join`
+//// decide who may listen: read a cookie or token there, and answer with a
+//// refusal for anyone else. A browser page from another site is always
+//// refused. A subscriber that falls 1,000 messages behind is closed, and
+//// its browser reconnects.
+////
+//// Megaphone carries the messages; this module keeps one hub for the whole
+//// node and turns its streams and sockets into routes.
+
+module channel
+
+import hotspur as app
+import hotspur/context
+import megaphone.{Message}
+import pooka/http
+import pooka/otp
+
+// Every topic on this node belongs to one hub, made on first use.
+_hub() -> megaphone.Hub {
+  context.once("channels", fn() { megaphone.hub("hotspur channels") })
+}
+
+/// Send `event` with `data` to every subscriber of `topic`, and return how
+/// many there were.
+publish(topic: String, event: String, data: String) -> Int {
+  megaphone.publish(_hub(), topic, event, data)
+}
+
+/// Receive this process's messages from `topic` until it exits or
+/// unsubscribes.
+subscribe(topic: String) -> Nil {
+  megaphone.subscribe(_hub(), topic)
+}
+
+/// Stop receiving `topic`.
+unsubscribe(topic: String) -> Nil {
+  megaphone.unsubscribe(_hub(), topic)
+}
+
+/// The next message for this process, waiting up to `timeout`
+/// milliseconds.
+next(timeout: Int) -> Option(Message) {
+  megaphone.next(_hub(), timeout)
+}
+
+/// The calling process's channel inbox: `next` reads it, and `tell` sends
+/// to it directly. Hand it to whoever should reach this process alone.
+inbox() -> otp.Subject(Message) {
+  megaphone.inbox(_hub())
+}
+
+/// Send `event` with `data` to one process's `inbox`, as a message on the
+/// reserved topic `__direct`. A process too far behind is stopped instead.
+tell(inbox: otp.Subject(Message), process: Pid, event: String, data: String) -> Nil {
+  megaphone.tell(_hub(), inbox, process, event, data)
+}
+
+/// How many processes listen to `topic` now.
+subscribers(topic: String) -> Int {
+  megaphone.subscribers(_hub(), topic)
+}
+
+/// A route that streams the messages of the topics `topics` allows, as
+/// server-sent events.
+events(
+  path: String,
+  topics: fn(http.Request) -> Result(List(String), http.Response)
+) -> app.Route {
+  app.event_stream(path, megaphone.events(_hub(), topics))
+}
+
+/// A route that opens `conversation` as a WebSocket. A refused request
+/// gets the response `join` gave.
+socket(path: String, conversation: megaphone.Socket) -> app.Route {
+  app.websocket(path, fn(request) {
+    let names = megaphone.allowed(request, conversation.join)?
+    // The topics are decided once; the socket follows them.
+    let decided = megaphone.Socket(fn(_) { Ok(names) }, conversation.receive)
+    match megaphone.socket(_hub(), decided)(request) {
+      Some(found) -> Ok(found)
+      None -> Error(http.text(403, "Connect from this site."))
+    }
+  })
+}
+
+/// Check browser origin metadata before joining a topic or mounting a view.
+/// Requests without browser metadata still go through application authorization.
+same_site(request: http.Request) -> Bool {
+  megaphone.same_site(request)
+}

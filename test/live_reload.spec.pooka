@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module live_reload_test
+
+import hotspur/live_reload
+import pooka/http
+import pooka/string
+
+test "stylesheet-only changes swap in place and anything else reloads" {
+  assert live_reload.kind(["assets/css/app.css"]) == "css"
+  assert live_reload.kind(["assets/css/app.css", "assets/css/books.css"]) == "css"
+  assert live_reload.kind(["src/shop/views/books/index.tuck.html"]) == "page"
+  assert live_reload.kind(["assets/css/app.css", "assets/js/app.js"]) == "page"
+  assert live_reload.kind([]) == "page"
+}
+
+test "the script goes before the last closing body tag of an HTML page" {
+  let page = http.html(200, "<body><p>a</p></body><!-- </body> --></body>")
+  let assert Ok(text) = live_reload.inject(page).text()
+  assert string.ends_with(text, live_reload.script() + "</body>")
+  assert string.starts_with(text, "<body><p>a</p></body><!-- </body> -->")
+}
+
+test "pages without a body tag get the script at the end, other types none" {
+  let assert Ok(text) = live_reload.inject(http.html(200, "<p>bare</p>")).text()
+  assert text == "<p>bare</p>" + live_reload.script()
+  let json = http.json(200, "{\"body\":\"</body>\"}")
+  assert live_reload.inject(json).text() == Ok("{\"body\":\"</body>\"}")
+  // A sandboxed page could not run it.
+  let framed = http.html(200, "<p>mail</p></body>").with_header(
+    "content-security-policy",
+    "default-src 'none'; sandbox"
+  )
+  assert live_reload.inject(framed).text() == Ok("<p>mail</p></body>")
+}
+
+test "only a GET of the reload path opens the event stream" {
+  let request = http.default_request()
+  let assert Some(_) = live_reload.stream(
+    request.with_path("/__hotspur/reload")
+  )
+  let assert None = live_reload.stream(request.with_path("/"))
+  let assert None = live_reload.stream(
+    request.with_path("/__hotspur/reload").with_method(http.Post())
+  )
+}

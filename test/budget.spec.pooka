@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module budget_test
+
+import envolve
+import hotspur
+import hotspur/budget
+import hotspur/config.{Limits}
+import pooka/http
+import pooka/httpc
+import pooka/int
+import pooka/otp
+import pooka/string
+import tome
+import whiplash
+
+_limits(toml: String) -> Result(Limits, String) {
+  let assert Ok(parsed) = tome.parse(
+    "[database]\npath = \"x.sqlite3\"\n" + toml
+  )
+  case_config(parsed)
+}
+
+case_config(parsed: tome.Toml) -> Result(Limits, String) {
+  match config.from(
+    "development",
+    parsed,
+    envolve.Source([]),
+    "config/development.toml"
+  ) {
+    Ok(loaded) -> Ok(loaded.limits)
+    Error(message) -> Error(message)
+  }
+}
+
+test "limits default sensibly and are read from [limits]" {
+  assert _limits("") == Ok(config.default_limits())
+  assert _limits(
+    "[limits]\nmax_body = 2048\nmax_requests = 0\nhandler_timeout = 500"
+  ) ==
+  Ok(Limits(2048, 30000, 1024, 0, 500))
+  let assert Error(message) = _limits("[limits]\nrequest_timeout = 0")
+  assert string.contains(
+    message,
+    "request_timeout must be a whole number of at least 1"
+  )
+}
+
+_post(path: String, body: String, declared: Option(Int)) -> http.Response {
+  let request = http.default_request().with_method(http.Post()).with_path(path).with_body(
+    <<body:utf8>>
+  )
+  let request = match declared {
+    Some(length) -> request.with_header("content-length", int.to_string(length))
+    None -> request
+  }
+  hotspur.dispatch(
+    [
+      hotspur.post("/notes", fn(_) { http.text(201, "saved") }).limit_body(8),
+      hotspur.post("/api/notes", fn(_) { http.text(201, "saved") }).limit_body(
+        8
+      )
+    ],
+    hotspur.Environment.Test,
+    request
+  )
+}
+
+test "a route's body limit refuses a larger body or declared length with 413" {
+  assert _post("/notes", "12345678", None).status == 201
+  assert _post("/notes", "123456789", None).status == 413
+  assert _post("/notes", "1", Some(100)).status == 413
+  let api = _post("/api/notes", "123456789", None)
+  assert api.status == 413
+  assert api.header("content-type") == Some("application/problem+json")
+  assert string.contains(
+    api.text() |> fn(text) {
+      let assert Ok(found) = text
+      found
+    },
+    "larger than this route accepts (8 bytes)"
+  )
+}
+
+_start(limits: Limits, action: fn(http.Request) -> http.Response) -> whiplash.Running {
+  let application = hotspur.Application(
+    [hotspur.get("/work", action)],
+    [],
+    [],
+    hotspur.Environment.Test,
+    False
+  )
+  let assert Ok(site) = hotspur.start_with(
+    whiplash.options(0),
+    application,
+    limits,
+    config.default_uploads()
+  )
+  site
+}
+
+test "requests beyond max_requests get 503 with Retry-After" {
+  let guarded = budget.guard(Limits(1048576, 30000, 1024, 1, 0), True, fn(_) {
+    otp.sleep(600)
+    http.text(200, "done")
+  })
+  let request = http.default_request().with_path("/work")
+  let first: otp.Subject(http.Response) = otp.new_subject()
+  let _ = otp.spawn(fn() { otp.send(first, guarded(request)) })
+  otp.sleep(150)
+  let busy = guarded(request)
+  let assert Some(finished) = otp.receive(first, 5000)
+  assert busy.status == 503
+  assert busy.header("retry-after") == Some("1")
+  assert finished.status == 200
+  assert guarded(request).status == 200
+}
+
+test "a handler that overruns handler_timeout is stopped with 503" {
+  let site = _start(Limits(1048576, 30000, 1024, 0, 200), fn(_) {
+    otp.sleep(3000)
+    http.text(200, "too late")
+  })
+  let url = "http://127.0.0.1:" + int.to_string(site.port) + "/work"
+  let assert Ok(reply) = httpc.get(url)
+  whiplash.stop(site)
+  assert reply.status == 503
+}
+
+test "a handler within its time answers normally" {
+  let site = _start(Limits(1048576, 30000, 1024, 4, 2000), fn(_) {
+    otp.sleep(50)
+    http.text(200, "on time")
+  })
+  let assert Ok(reply) = httpc.get(
+    "http://127.0.0.1:" + int.to_string(site.port) + "/work"
+  )
+  whiplash.stop(site)
+  assert reply.status == 200
+  assert reply.text() == Ok("on time")
+}

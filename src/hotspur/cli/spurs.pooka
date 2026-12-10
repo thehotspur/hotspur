@@ -1,0 +1,881 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Spurs: packages that extend a Hotspur app, listed in a `[spurs]`
+//// section of its `pooka.toml`.
+////
+//// ```toml
+//// [spurs]
+//// admin = "0.1.0"
+//// lively = { path = "../lively" }
+//// ```
+////
+//// A version names a release in the spur catalogue, the
+//// `thehotspur/catalogue` repository, or the file or address in
+//// `HOTSPUR_CATALOGUE`. A `path` or `git` table points at a spur directly,
+//// for local work. Pooka itself ignores `[spurs]`, so Hotspur keeps a
+//// matching block in `[dependencies]`, between two comment lines it
+//// owns. `sync` rewrites that block; edit `[spurs]` instead.
+////
+//// A spur is a Pooka package with a `spur.toml` beside its `pooka.toml`:
+//// its name, the Hotspur versions it supports, whether it is for
+//// development or for running apps, and how to use it. `templates/`, if
+//// present, holds files that `hotspur add spur` copies into the app.
+
+module spurs
+
+import pooka/file
+import pooka/http
+import pooka/httpc
+import pooka/json.{JArray, JObject, JString, Json}
+import pooka/list
+import pooka/path
+import pooka/env
+import pooka/process
+import pooka/string
+import tome
+
+/// Where a spur comes from.
+class Source {}
+
+/// A release from the catalogue.
+class Release(version: String) is Source
+
+/// A directory on this machine.
+class Local(path: String) is Source
+
+/// A Git repository at a tag, branch or commit.
+class Remote(url: String, ref: String) is Source
+
+/// One line of `[spurs]`.
+class Spur(name: String, source: Source)
+
+/// One spur in the catalogue: its name, repository, description, whether
+/// it is for development or for running apps, the Hotspur versions it
+/// supports, and its released versions, oldest first.
+class Entry(
+  name: String,
+  repository: String,
+  description: String,
+  kind: String,
+  hotspur: String,
+  versions: List(String)
+)
+
+/// The catalogue Hotspur reads when `HOTSPUR_CATALOGUE` is not set.
+default_catalogue() -> String {
+  "https://raw.githubusercontent.com/thehotspur/catalogue/main/catalogue.json"
+}
+
+/// The README badge that marks a package as a spur: the Hotspur mark on
+/// "hotspur | spur", linking to the catalogue.
+badge() -> String {
+  "[![Hotspur spur](https://img.shields.io/badge/hotspur-spur-211C1B?style=for-the-badge&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NzAgNjg3IiB3aWR0aD0iNjcwIiBoZWlnaHQ9IjY4NyI+PGRlZnM+PC9kZWZzPjxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKDAuMDAwMDAwLDY4Ny4wMDAwMDApIHNjYWxlKDAuMTAwMDAwLC0wLjEwMDAwMCkiPjxwYXRoIGZpbGw9IiNGRjZBMDAiIGQ9Ik01NzIwIDYzNzAgYy0zMzcgLTQwIC02NTkgLTIxOSAtODMxIC00NjIgLTEzNCAtMTkxIC0xNzUgLTMwOSAtNTA1IC0xNDY4IC03NSAtMjYxIC0xNDIgLTQ4NyAtMTUwIC01MDMgLTIwIC0zNyAtMzcgLTQyIC0xOTQgLTU2IC03NCAtNyAtMjYzIC0yNSAtNDIwIC00MSAtNDEwIC00MiAtNjU5IC02MiAtNjc3IC01NiAtMTkgOCAtMTUgMzUgMjUgMTQ2IDI4IDc3IDcxIDIyNCAxODQgNjI1IDcwIDI1MSAyMTYgODM4IDIyOCA5MTggMzcgMjQ3IC01NiA0NTYgLTI2MiA1OTMgLTExMCA3NCAtMTU5IDg3IC0zMzYgOTIgLTQzOCAxMiAtNzg4IC0xNTYgLTEwMDAgLTQ4MCAtOTcgLTE1MCAtMTU2IC0zMzcgLTM5MiAtMTI1MyAtMjggLTExMCAtOTEgLTM0OCAtMTQwIC01MzAgLTM1OSAtMTMzOCAtNzQ0IC0yODYxIC03NjAgLTMwMDYgLTMxIC0yODQgMTIyIC01MDggNDE4IC02MTMgMzUwIC0xMjQgODY5IDc0IDExMDAgNDE5IDEwMCAxNTAgMTYyIDMxOSAyNTIgNjg5IDMyIDEzMyA4MyAzMzEgMTEzIDQ0MSAzMCAxMTAgNjkgMjY1IDg3IDM0NSA0MiAxOTEgNDkgMjA2IDk3IDIxOSA4MCAyMSA3MTkgMTAyIDk1OCAxMjEgMTM4IDExIDI2NCAyMyAyODIgMjYgNDIgOCA3MyAtMyA3MyAtMjYgMCAtMTAgLTI1IC05NiAtNTUgLTE5MSAtNjIgLTE5NSAtMjM2IC04NjkgLTI2MCAtMTAwMyAtNDUgLTI2MSAwIC00NTAgMTQzIC01OTQgMjYwIC0yNjIgODEwIC0yMzIgMTE4MCA2NCAxODUgMTQ4IDI4MSAzMjAgMzgyIDY4MSAyMyA4MSA2NCAyMjUgOTEgMzE5IDI3IDk0IDU4IDIxMSA2OSAyNjAgMTEgNDkgNDcgMTg0IDgwIDI5OSAzMiAxMTYgMTAyIDM3NCAxNTUgNTc1IDUzIDIwMSAxMTQgNDI0IDEzNSA0OTUgNTEgMTY3IDE1MSA1MjkgMjQxIDg2NSA2MiAyMzQgMTEzIDQxMSAxOTUgNjg1IDEzIDQ0IDQ0IDE1NCA2OCAyNDUgNTAgMTg2IDY0IDIyMyAxMjkgMzMzIDc3IDEyOSA3OSAxNjQgMzAgNDAxIC00NCAyMTMgLTcxIDI2MyAtMTYxIDI5NiAtMzEgMTIgLTcyIDMzIC05MCA0NiAtMTAzIDc5IC0yNzIgMTA4IC00ODIgODR6Ii8+PC9nPjwvc3ZnPgo=)](https://github.com/thehotspur/catalogue)"
+}
+
+/// The first line of the block Hotspur keeps in `[dependencies]`.
+begin_marker() -> String {
+  "# Spurs, kept in sync with [spurs] by Hotspur. Edit [spurs] instead."
+}
+
+/// The last line of that block.
+end_marker() -> String {
+  "# End of spurs."
+}
+
+// --- reading [spurs] ------------------------------------------------------------
+
+/// The spurs a manifest lists, in order.
+declared(manifest: String) -> Result(List(Spur), String) {
+  let parsed = match tome.parse(manifest) {
+    Ok(found) -> Ok(found)
+    Error(problem) -> Error(
+      "pooka.toml is not valid TOML: " + tome.describe(problem)
+    )
+  }?
+  match tome.get(parsed, "spurs") {
+    None -> Ok([])
+    Some(table) -> match tome.as_entries(table) {
+      None -> Error("[spurs] must be a table")
+      Some(entries) -> list.try_map(entries, fn(entry) {
+        let #(name, value) = entry
+        let _ = valid_name(name)?
+        match value {
+          tome.TString(version) -> Ok(Spur(name, Release(version)))
+          _ -> match #(_text(value, "path"), _text(value, "git")) {
+            #(Some(found), _) -> Ok(Spur(name, Local(found)))
+            #(None, Some(url)) -> {
+              let ref = match #(
+                _text(value, "tag"),
+                _text(value, "branch"),
+                _text(value, "rev")
+              ) {
+                #(Some(tag), _, _) -> tag
+                #(_, Some(branch), _) -> branch
+                #(_, _, Some(rev)) -> rev
+                _ -> "main"
+              }
+              Ok(Spur(name, Remote(url, ref)))
+            }
+            _ -> Error(
+              "Spur " + name + " needs a version, a path or a git repository"
+            )
+          }
+        }
+      })
+    }
+  }
+}
+
+/// Is this a spur name: lowercase letters, digits and underscores,
+/// starting with a letter?
+valid_name(name: String) -> Result(Nil, String) {
+  let letters = string.to_list(name)
+  let fits = _letters_ok(letters) && name != ""
+  match fits {
+    True -> Ok(Nil)
+    False -> Error(
+      name + " is not a spur name: use lowercase letters, digits and underscores"
+    )
+  }
+}
+
+_letters_ok(letters: List(Int)) -> Bool {
+  match letters {
+    [] -> False
+    [first, ..rest] -> first >= 97 && first <= 122 && list.all(rest, fn(c) {
+      c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 95
+    })
+  }
+}
+
+// --- the catalogue --------------------------------------------------------------
+
+/// Read a catalogue: `{"spurs": [{"name", "repository", "description",
+/// "kind", "hotspur", "versions"}]}`.
+parse_catalogue(text: String) -> Result(List(Entry), String) {
+  let value = match json.decode(text) {
+    Ok(found) -> Ok(found)
+    Error(problem) -> Error(
+      "The catalogue is not valid JSON: " + json.describe(problem)
+    )
+  }?
+  match json.get(value, "spurs") {
+    Some(JArray(items)) -> list.try_map(items, fn(item) {
+      match #(
+        _string(item, "name"),
+        _string(item, "repository"),
+        json.get(item, "versions")
+      ) {
+        #(Some(name), Some(repository), Some(JArray(versions))) -> Ok(Entry(
+          name,
+          repository,
+          option_or(_string(item, "description"), ""),
+          option_or(_string(item, "kind"), "runtime"),
+          option_or(_string(item, "hotspur"), ""),
+          list.filter_map(versions, json.as_string)
+        ))
+        _ -> Error("A catalogue entry needs a name, a repository and versions")
+      }
+    })
+    _ -> Error("The catalogue needs a \"spurs\" list")
+  }
+}
+
+/// The catalogue as JSON text, entries sorted by name.
+encode_catalogue(entries: List(Entry)) -> String {
+  let sorted = list.sort_by(entries, fn(a: Entry, b: Entry) {
+    string.compare(a.name, b.name)
+  })
+  json.encode_pretty(
+    JObject([#("spurs", JArray(list.map(sorted, _entry_json)))])
+  ) + "\n"
+}
+
+/// The catalogue with `entry` added, or its versions merged into the
+/// entry of the same name.
+merge(entries: List(Entry), entry: Entry) -> List(Entry) {
+  match list.find(entries, fn(found: Entry) { found.name == entry.name }) {
+    None -> list.append(entries, entry)
+    Some(found) -> list.map(entries, fn(current: Entry) {
+      match current.name == entry.name {
+        False -> current
+        True -> Entry(
+          entry.name,
+          entry.repository,
+          entry.description,
+          entry.kind,
+          entry.hotspur,
+          list.unique(list.concat(found.versions, entry.versions))
+        )
+      }
+    })
+  }
+}
+
+/// What is wrong with a catalogue: bad names, repeated names, repositories
+/// that are not GitHub addresses, entries without versions, unknown kinds.
+check_catalogue(text: String) -> List(String) {
+  match parse_catalogue(text) {
+    Error(problem) -> [problem]
+    Ok(entries) -> {
+      let names = list.map(entries, fn(entry: Entry) { entry.name })
+      let repeated = list.filter(list.unique(names), fn(name) {
+        list.length(list.filter(names, fn(found) { found == name })) > 1
+      })
+      list.flatten([
+        list.map(repeated, fn(name) { name + " is listed twice" }),
+        list.flat_map(entries, fn(entry: Entry) {
+          list.flatten([
+            match valid_name(entry.name) {
+              Ok(Nil) -> []
+              Error(problem) -> [problem]
+            },
+            match string.starts_with(entry.repository, "https://github.com/") {
+              True -> []
+              False -> [
+                entry.name + ": the repository must be a https://github.com/ address"
+              ]
+            },
+            match entry.versions {
+              [] -> [entry.name + ": no versions"]
+              _ -> []
+            },
+            match entry.kind {
+              "runtime" | "development" -> []
+              _ -> [entry.name + ": kind must be runtime or development"]
+            },
+          ])
+        }),
+      ])
+    }
+  }
+}
+
+/// Load the catalogue from `HOTSPUR_CATALOGUE`, a file or an address, or
+/// from the default catalogue.
+load_catalogue() -> Result(List(Entry), String) {
+  let source = match env.get("HOTSPUR_CATALOGUE") {
+    Ok(Some(found)) if found != "" -> found
+    _ -> default_catalogue()
+  }
+  let text = match string.starts_with(source, "https://") || string.starts_with(
+    source,
+    "http://"
+  ) {
+    True -> {
+      let request = match http.get(source) {
+        Ok(found) -> Ok(found)
+        Error(_) -> Error("Not a catalogue address: " + source)
+      }?
+      match httpc.send(request) {
+        Ok(response) if response.status == 200 -> match response.text() {
+          Ok(body) -> Ok(body)
+          Error(_) -> Error("The catalogue is not UTF-8 text")
+        }
+        Ok(response) -> Error(
+          "The catalogue at " + source + " answered " + int_text(
+            response.status
+          )
+        )
+        Error(_) -> Error("Could not reach the catalogue at " + source)
+      }
+    }
+    False -> match file.read(source) {
+      Ok(body) -> Ok(body)
+      Error(_) -> Error("Could not read the catalogue " + source)
+    }
+  }?
+  parse_catalogue(text)
+}
+
+// --- [dependencies] -------------------------------------------------------------
+
+/// The dependency line a spur needs, as `name = { ... }`.
+dependency(spur: Spur, catalogue: List(Entry)) -> Result(String, String) {
+  match spur.source {
+    Local(found) -> Ok(spur.name + " = { path = " + _quote(found) + " }")
+    Remote(url, ref) -> Ok(
+      spur.name + " = { git = " + _quote(url) + ", tag = " + _quote(ref) + " }"
+    )
+    Release(version) -> match list.find(catalogue, fn(entry: Entry) {
+      entry.name == spur.name
+    }) {
+      None -> Error(spur.name + " is not in the spur catalogue")
+      Some(entry) -> match list.contains(entry.versions, version) {
+        False -> Error(
+          spur.name + " has no version " + version + " in the catalogue (it has " + string.join(
+            entry.versions,
+            ", "
+          ) + ")"
+        )
+        True -> Ok(
+          spur.name + " = { git = " + _quote(entry.repository) + ", tag = " + _quote(
+            "v" + version
+          ) + " }"
+        )
+      }
+    }
+  }
+}
+
+/// The manifest with Hotspur's block in `[dependencies]` holding `lines`.
+/// A dependency outside the block with a spur's name is an error, since
+/// the two would fight.
+with_block(manifest: String, names: List(String), lines: List(String)) -> Result(
+  String,
+  String
+) {
+  let kept = _without_block(string.split(manifest, "\n"))
+  let #(before, section, after) = _split_section(kept, "[dependencies]")
+  let clash = list.find(section, fn(line) {
+    list.any(names, fn(name) { _declares(line, name) })
+  })
+  let _ = match clash {
+    Some(line) -> Error(
+      "Remove `" + string.trim(line) + "` from [dependencies]: it is a spur, listed in [spurs]"
+    )
+    None -> Ok(Nil)
+  }?
+  let section = _trim_end(section)
+  let block = match lines {
+    [] -> []
+    _ -> list.flatten([[begin_marker()], lines, [end_marker()]])
+  }
+  let has_header = list.any(before, fn(line) {
+    string.trim(line) == "[dependencies]"
+  })
+  let #(before, section) = match has_header {
+    True -> #(before, list.concat(section, block))
+    False -> #(
+      list.append(_trim_end(before), ""),
+      list.concat(["[dependencies]"], block)
+    )
+  }
+  let joined = list.flatten([before, section, match after {
+    [] -> []
+    _ -> ["", ..after]
+  }])
+  Ok(string.join(joined, "\n") |> _ending)
+}
+
+/// The manifest with `spur` set in `[spurs]`, replacing a line with the
+/// same name or adding the section.
+with_spur(manifest: String, name: String, value: String) -> String {
+  let lines = string.split(manifest, "\n")
+  let line = name + " = " + value
+  match _split_section(lines, "[spurs]") {
+    #(before, section, after) if before != [] || section != [] -> {
+      let header_present = list.any(before, fn(l) {
+        string.trim(l) == "[spurs]"
+      })
+      match header_present {
+        False -> string.join(
+          list.flatten([_trim_end(lines), ["", "[spurs]", line]]),
+          "\n"
+        ) |> _ending
+        True -> {
+          let replaced = _replace_line(section, name, line)
+          string.join(
+            list.flatten([before, replaced, match after {
+              [] -> []
+              _ -> ["", ..after]
+            }]),
+            "\n"
+          ) |> _ending
+        }
+      }
+    }
+    _ -> string.join(
+      list.flatten([_trim_end(lines), ["", "[spurs]", line]]),
+      "\n"
+    ) |> _ending
+  }
+}
+
+_replace_line(section: List(String), name: String, line: String) -> List(String) {
+  let section = _trim_end(section)
+  match list.any(section, fn(l) { _declares(l, name) }) {
+    True -> list.map(section, fn(l) {
+      match _declares(l, name) {
+        True -> line
+        False -> l
+      }
+    })
+    False -> list.append(section, line)
+  }
+}
+
+/// Rewrite `pooka.toml` in the current directory so `[dependencies]` holds
+/// what `[spurs]` lists, and return the spurs' names. The catalogue is read
+/// only when a spur names a version.
+sync() -> Result(List(String), String) {
+  let manifest = match file.read("pooka.toml") {
+    Ok(found) -> Ok(found)
+    Error(_) -> Error("Run this in a Hotspur project, where pooka.toml is")
+  }?
+  let spurs = declared(manifest)?
+  let needs_catalogue = list.any(spurs, fn(spur: Spur) {
+    match spur.source {
+      Release(_) -> True
+      _ -> False
+    }
+  })
+  let catalogue = match needs_catalogue {
+    True -> load_catalogue()?
+    False -> []
+  }
+  let lines = list.try_map(spurs, fn(spur) { dependency(spur, catalogue) })?
+  let names = list.map(spurs, fn(spur: Spur) { spur.name })
+  let updated = with_block(manifest, names, lines)?
+  let _ = match updated == manifest {
+    True -> Ok(Nil)
+    False -> match file.write("pooka.toml", updated) {
+      Ok(Nil) -> Ok(Nil)
+      Error(_) -> Error("Could not write pooka.toml")
+    }
+  }?
+  Ok(names)
+}
+
+// --- a spur's own files ---------------------------------------------------------
+
+/// A spur's `spur.toml`: its name, the Hotspur versions it supports, its
+/// kind, and how to use it.
+class Manifest(name: String, hotspur: String, kind: String, usage: String)
+
+/// Read a spur's `spur.toml`.
+read_manifest(text: String) -> Result(Manifest, String) {
+  let parsed = match tome.parse(text) {
+    Ok(found) -> Ok(found)
+    Error(problem) -> Error(
+      "spur.toml is not valid TOML: " + tome.describe(problem)
+    )
+  }?
+  match #(_text(parsed, "name"), _text(parsed, "hotspur")) {
+    #(Some(name), Some(range)) -> Ok(Manifest(
+      name,
+      range,
+      option_or(_text(parsed, "kind"), "runtime"),
+      option_or(_text(parsed, "usage"), "")
+    ))
+    _ -> Error("spur.toml needs a name and the Hotspur versions it supports")
+  }
+}
+
+/// Copy a spur's templates into the app, keeping files the app already
+/// has, and return what was copied.
+copy_templates(from: String, to: String) -> List(String) {
+  _files(from)
+  |> list.filter(fn(relative) { path.basename(relative) != ".gitkeep" })
+  |> list.filter_map(fn(relative) {
+    let target = path.join([to, relative])
+    match file.exists(target) {
+      Ok(True) -> None
+      _ -> {
+        let _ = file.create_directories(path.dirname(target))
+        match file.copy(path.join([from, relative]), target) {
+          Ok(Nil) -> Some(relative)
+          Error(_) -> None
+        }
+      }
+    }
+  })
+}
+
+// --- helpers --------------------------------------------------------------------
+
+/// The value of an option, or `fallback`.
+option_or(value: Option(String), fallback: String) -> String {
+  match value {
+    Some(found) -> found
+    None -> fallback
+  }
+}
+
+/// A whole number as text.
+int_text(number: Int) -> String {
+  json.encode(json.JInt(number))
+}
+
+_entry_json(entry: Entry) -> Json {
+  JObject([
+    #("name", JString(entry.name)),
+    #("repository", JString(entry.repository)),
+    #("description", JString(entry.description)),
+    #("kind", JString(entry.kind)),
+    #("hotspur", JString(entry.hotspur)),
+    #("versions", JArray(list.map(entry.versions, JString))),
+  ])
+}
+
+_string(value: Json, key: String) -> Option(String) {
+  match json.get(value, key) {
+    Some(found) -> json.as_string(found)
+    None -> None
+  }
+}
+
+_text(value: tome.Toml, key: String) -> Option(String) {
+  match tome.get(value, key) {
+    Some(found) -> tome.as_string(found)
+    None -> None
+  }
+}
+
+_quote(text: String) -> String {
+  json.encode(JString(text))
+}
+
+_declares(line: String, name: String) -> Bool {
+  let trimmed = string.trim(line)
+  match string.split_once(trimmed, "=") {
+    Some(#(key, _)) -> string.trim(key) == name
+    None -> False
+  }
+}
+
+// Lines before the section's header (header included), the section's own
+// lines, and the lines from the next header on.
+_split_section(lines: List(String), header: String) -> #(
+  List(String),
+  List(String),
+  List(String)
+) {
+  let #(before, rest) = list.split_while(lines, fn(line) {
+    string.trim(line) != header
+  })
+  match rest {
+    [] -> #(lines, [], [])
+    [found, ..body] -> {
+      let #(section, after) = list.split_while(body, fn(line) {
+        !string.starts_with(string.trim(line), "[")
+      })
+      #(list.append(before, found), section, after)
+    }
+  }
+}
+
+_without_block(lines: List(String)) -> List(String) {
+  let #(before, rest) = list.split_while(lines, fn(line) {
+    line != begin_marker()
+  })
+  match rest {
+    [] -> lines
+    _ -> {
+      let #(_, after) = list.split_while(rest, fn(line) {
+        line != end_marker()
+      })
+      match after {
+        [_, ..tail] -> list.concat(before, tail)
+        [] -> before
+      }
+    }
+  }
+}
+
+_trim_end(lines: List(String)) -> List(String) {
+  list.reverse(list.drop_while(list.reverse(lines), fn(line) {
+    string.trim(line) == ""
+  }))
+}
+
+_ending(text: String) -> String {
+  string.trim_end(text) + "\n"
+}
+
+_files(root: String) -> List(String) {
+  _walk(root, "")
+}
+
+_walk(root: String, prefix: String) -> List(String) {
+  let directory = match prefix {
+    "" -> root
+    _ -> path.join([root, prefix])
+  }
+  match file.list_directory(directory) {
+    Ok(names) -> list.flat_map(list.sort(names), fn(name) {
+      let relative = match prefix {
+        "" -> name
+        _ -> path.join([prefix, name])
+      }
+      match file.is_directory(path.join([root, relative])) {
+        Ok(True) -> _walk(root, relative)
+        _ -> [relative]
+      }
+    })
+    Error(_) -> []
+  }
+}
+
+// --- the commands ---------------------------------------------------------------
+
+/// `hotspur add spur NAME[@VERSION]`, or with `path` a spur in a local
+/// directory: list it in `[spurs]`, sync `[dependencies]`, download it,
+/// copy its templates into the app, and say how to use it.
+add(spec: String, local: Option(String)) -> Result(List(String), String) {
+  let #(name, wanted) = match string.split_once(spec, "@") {
+    Some(#(found, version)) -> #(found, Some(version))
+    None -> #(spec, None)
+  }
+  let _ = valid_name(name)?
+  let value = match local {
+    Some(found) -> Ok("{ path = " + _quote(found) + " }")
+    None -> {
+      let catalogue = load_catalogue()?
+      match list.find(catalogue, fn(entry: Entry) { entry.name == name }) {
+        None -> Error(name + " is not in the spur catalogue")
+        Some(entry) -> match #(wanted, list.last(entry.versions)) {
+          #(Some(version), _) -> Ok(_quote(version))
+          #(None, Some(latest)) -> Ok(_quote(latest))
+          #(None, None) -> Error(name + " has no released versions")
+        }
+      }
+    }
+  }?
+  let manifest = match file.read("pooka.toml") {
+    Ok(found) -> Ok(found)
+    Error(_) -> Error("Run this in a Hotspur project, where pooka.toml is")
+  }?
+  let _ = match file.write("pooka.toml", with_spur(manifest, name, value)) {
+    Ok(Nil) -> Ok(Nil)
+    Error(_) -> Error("Could not write pooka.toml")
+  }?
+  let _ = sync()?
+  let _ = _run("pooka", ["deps", "download"], ".")?
+  let directory = match local {
+    Some(found) -> found
+    None -> _package_directory(name)
+  }
+  let about = match file.read(path.join([directory, "spur.toml"])) {
+    Ok(text) -> read_manifest(text)
+    Error(_) -> Error(name + " has no spur.toml, so it is not a spur")
+  }?
+  let copied = copy_templates(path.join([directory, "templates"]), ".")
+  Ok(list.flatten([
+    ["Added " + name + " to [spurs] and [dependencies]."],
+    list.map(copied, fn(relative) { "Copied " + relative }),
+    match about.kind {
+      "development" -> [
+        "It is a development spur: mount it only in development."
+      ]
+      _ -> []
+    },
+    match string.trim(about.usage) {
+      "" -> []
+      usage -> ["Use it like this:", "", usage]
+    },
+  ]))
+}
+
+/// `hotspur new spur NAME`: a spur project in a new directory, with a
+/// test. `hotspur` is the dependency line to write for Hotspur.
+new_spur(name: String, hotspur: String) -> Result(Nil, String) {
+  let _ = valid_name(name)?
+  let _ = match file.exists(name) {
+    Ok(True) -> Error(name + " already exists")
+    _ -> Ok(Nil)
+  }?
+  let title = string.uppercase(string.slice(name, 0, 1)) + string.drop_start(
+    string.replace(name, "_", " "),
+    1
+  )
+  let files = [
+    #(
+      "pooka.toml",
+      "name = \"" + name + "\"\nversion = \"0.1.0\"\ndescription = \"" + title + ", a spur for Hotspur apps\"\n\n[dependencies]\nhotspur = " + hotspur + "\npooka_stdlib = \">= 0.6.0 and < 1.0.0\"\npooka_http = \">= 1.0.0 and < 2.0.0\"\n"
+    ),
+    #(
+      "spur.toml",
+      "name = \"" + name + "\"\nhotspur = \">= 0.1.0 and < 0.2.0\"\nkind = \"runtime\"\nusage = \"\"\"\nlet application = " + name + ".mount(application, \"/" + name + "\")\n\"\"\"\n"
+    ),
+    #(
+      "src/" + name + ".pooka",
+      "//// " + title + ", a spur for Hotspur apps.\n\nmodule " + name + "\n\nimport hotspur as app\nimport pooka/http\nimport pooka/list\n\n/// Add this spur's routes to an application, under `base`.\nmount(application: app.Application, base: String) -> app.Application {\n  let mounted = app.Application(\n    list.concat(routes(base), application.routes),\n    application.middleware,\n    application.workers,\n    application.environment,\n    application.welcome_page\n  )\n  match application.html_errors() {\n    True -> mounted\n    False -> mounted.as_api()\n  }\n}\n\n/// This spur's routes, under `base`.\nroutes(base: String) -> List(app.Route) {\n  [app.get(base, fn(_request) { http.text(200, \"Hello from " + name + "\") })]\n}\n"
+    ),
+    #(
+      "test/" + name + ".spec.pooka",
+      "module " + name + "_test\n\nimport hotspur as app\nimport " + name + "\nimport pooka/http\n\ntest \"the spur answers under its base\" {\n  let application = app.Application([], [], [], app.Environment.Test, False)\n  let handle = app.handler(" + name + ".mount(application, \"/" + name + "\"))\n  let assert Ok(request) = http.get(\"http://127.0.0.1/" + name + "\")\n  assert handle(request).text() == Ok(\"Hello from " + name + "\")\n}\n"
+    ),
+    #(
+      "README.md",
+      "# " + title + "\n\n" + badge() + "\n\nA spur for Hotspur apps.\n\n## Installation\n\n```sh\nhotspur add spur " + name + "\n```\n"
+    ),
+    #(
+      "CHANGELOG.md",
+      "# Changelog\n\n## 0.1.0 - Unreleased\n\n- First release.\n"
+    ),
+    #(".gitignore", "/build\n*.beam\n*.ez\nerl_crash.dump\n.DS_Store\n"),
+    #("templates/.gitkeep", ""),
+  ]
+  list.try_each(files, fn(entry) {
+    let #(relative, content) = entry
+    let target = path.join([name, relative])
+    let _ = file.create_directories(path.dirname(target))
+    match file.write(target, content) {
+      Ok(Nil) -> Ok(Nil)
+      Error(_) -> Error("Could not write " + target)
+    }
+  })
+}
+
+/// The catalogue entry for the spur in the current directory, from its
+/// `spur.toml` and `pooka.toml`.
+entry_here() -> Result(Entry, String) {
+  let about = match file.read("spur.toml") {
+    Ok(text) -> read_manifest(text)
+    Error(_) -> Error("Run this in a spur, where spur.toml is")
+  }?
+  let manifest = match file.read("pooka.toml") {
+    Ok(text) -> match tome.parse(text) {
+      Ok(found) -> Ok(found)
+      Error(problem) -> Error(
+        "pooka.toml is not valid TOML: " + tome.describe(problem)
+      )
+    }
+    Error(_) -> Error("A spur needs a pooka.toml")
+  }?
+  let name = option_or(_text(manifest, "name"), "")
+  let _ = match name == about.name {
+    True -> Ok(Nil)
+    False -> Error(
+      "spur.toml names " + about.name + " but pooka.toml names " + name
+    )
+  }?
+  let version = match _text(manifest, "version") {
+    Some(found) -> Ok(found)
+    None -> Error("pooka.toml needs a version")
+  }?
+  let repository = match tome.get(manifest, "repository") {
+    Some(table) -> match #(
+      _text(table, "type"),
+      _text(table, "user"),
+      _text(table, "repo")
+    ) {
+      #(Some("github"), Some(user), Some(repo)) -> Ok(
+        "https://github.com/" + user + "/" + repo
+      )
+      _ -> Error("Only GitHub repositories can be published to the catalogue")
+    }
+    None -> Error(
+      "pooka.toml needs a repository, such as { type = \"github\", user = \"you\", repo = \"" + name + "\" }"
+    )
+  }?
+  Ok(Entry(
+    name,
+    repository,
+    option_or(_text(manifest, "description"), ""),
+    about.kind,
+    about.hotspur,
+    [version]
+  ))
+}
+
+/// `hotspur publish spur`: check the spur in the current directory and
+/// open a pull request that lists its version in the catalogue. The tag
+/// `v<version>` must already be pushed. With `dry_run`, only show the
+/// entry.
+publish(dry_run: Bool) -> Result(List(String), String) {
+  let entry = entry_here()?
+  let assert [version] = entry.versions
+  let _ = match file.exists("README.md") {
+    Ok(True) -> Ok(Nil)
+    _ -> Error("A spur needs a README.md")
+  }?
+  let _ = _run("pooka", ["test"], ".")?
+  let tag = "v" + version
+  let remote = _run(
+    "git",
+    ["ls-remote", "--tags", "origin", "refs/tags/" + tag],
+    "."
+  )?
+  let _ = match string.trim(remote) {
+    "" -> Error(
+      "Push the tag first: git tag " + tag + " && git push origin " + tag
+    )
+    _ -> Ok(Nil)
+  }?
+  let shown = encode_catalogue([entry])
+  match dry_run {
+    True -> Ok(["The catalogue entry would be:", shown])
+    False -> {
+      let workspace = path.join(["build", "catalogue"])
+      let _ = file.delete_all(workspace)
+      let _ = _run(
+        "gh",
+        ["repo", "clone", "thehotspur/catalogue", workspace],
+        "."
+      )?
+      let branch = "spur/" + entry.name + "-" + version
+      let _ = _run("git", ["checkout", "-b", branch], workspace)?
+      let current = match file.read(path.join([workspace, "catalogue.json"])) {
+        Ok(text) -> parse_catalogue(text)
+        Error(_) -> Ok([])
+      }?
+      let _ = match file.write(
+        path.join([workspace, "catalogue.json"]),
+        encode_catalogue(merge(current, entry))
+      ) {
+        Ok(Nil) -> Ok(Nil)
+        Error(_) -> Error("Could not write the catalogue")
+      }?
+      let _ = _run(
+        "git",
+        ["commit", "-am", "List " + entry.name + " " + version],
+        workspace
+      )?
+      // Push to the catalogue, or to a fork when that is not allowed.
+      let _ = match _run("git", ["push", "origin", branch], workspace) {
+        Ok(_) -> Ok("")
+        Error(_) -> {
+          let _ = _run(
+            "gh",
+            ["repo", "fork", "--remote", "--remote-name", "fork"],
+            workspace
+          )?
+          _run("git", ["push", "fork", branch], workspace)
+        }
+      }?
+      let link = _run(
+        "gh",
+        [
+          "pr",
+          "create",
+          "--repo",
+          "thehotspur/catalogue",
+          "--fill",
+          "--head",
+          branch
+        ],
+        workspace
+      )?
+      Ok(["Opened " + string.trim(link)])
+    }
+  }
+}
+
+_run(command: String, args: List(String), directory: String) -> Result(
+  String,
+  String
+) {
+  match process.run_in(command, args, directory) {
+    Ok(output) if output.status == 0 -> Ok(output.stdout)
+    Ok(output) -> Error(
+      command + " " + string.join(args, " ") + " failed:\n" + output.stdout + output.stderr
+    )
+    Error(_) -> Error("Could not run " + command + ". Is it installed?")
+  }
+}
+
+// A downloaded spur's directory under build/packages.
+_package_directory(name: String) -> String {
+  let root = path.join(["build", "packages"])
+  match file.list_directory(root) {
+    Ok(names) -> match list.find(names, fn(found) {
+      found == name || string.starts_with(found, name + "-")
+    }) {
+      Some(found) -> path.join([root, found])
+      None -> path.join([root, name])
+    }
+    Error(_) -> path.join([root, name])
+  }
+}

@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// `hotspur auth install`: accounts with email and password.
+////
+//// It writes a migration for the `users` and `sign_in_attempts` tables,
+//// and wires `hotspur/accounts` into `application.pooka`: the database,
+//// server-side sessions stored in it, and the account pages. That works
+//// on the starter's application and on one the admin installer changed.
+//// For anything else it prints the lines to add.
+
+module auth_generator
+
+import hotspur/accounts
+import hotspur/development
+import pooka/file
+import pooka/int
+import pooka/list
+import pooka/result
+import pooka/string
+import tome
+
+/// Install accounts and return what to tell the person running it.
+install() -> Result(List(String), String) {
+  let name = _name()?
+  let migrations = development.migration_files()?
+  let _ = match list.any(migrations, fn(found) {
+    string.ends_with(found, "_create_users.sql")
+  }) {
+    True -> Error(
+      "A users table migration already exists. Accounts may be installed already."
+    )
+    False -> Ok(Nil)
+  }?
+  let number = list.fold(migrations, 0, fn(highest, found) {
+    match string.split(found, "_") {
+      [prefix, ..] -> match int.parse(prefix) {
+        Ok(n) if n > highest -> n
+        _ -> highest
+      }
+      [] -> highest
+    }
+  }) + 1
+  let migration = "priv/migrations/" + int.to_string(number) + "_create_users"
+  let _ = _write(migration + ".sql", accounts.migration())?
+  let _ = _write(migration + ".down.sql", accounts.migration_down())?
+  let path = "src/" + name + "/application.pooka"
+  let wired = match file.read(path) {
+    Ok(source) -> match wire(source) {
+      Some(updated) -> {
+        let _ = _write(path, updated)?
+        ["Wired accounts and server-side sessions into " + path]
+      }
+      None -> by_hand(path)
+    }
+    Error(_) -> by_hand(path)
+  }
+  Ok(
+    list.flatten(
+      [
+        ["Created " + migration + ".sql"],
+        wired,
+        [
+          "Next: hotspur db migrate, then open /sign-up.",
+          "Protect a route with auth.required(action); read the user with users.current().",
+          "Reset links print to the log until you pass a mailer with accounts.with_mailer, and need SITE_URL in production."
+        ]
+      ]
+    )
+  )
+}
+
+/// `application.pooka` with accounts wired in, when it still has a shape
+/// the installer knows: the starter's, or the admin installer's.
+wire(source: String) -> Option(String) {
+  let call = "server.Application(routes.all(), [shared], [], environment, True)"
+  let wired_call = "server.Application(\n      list.concat(routes.all(), users.routes()),\n      [shared, sessions.middleware()],\n      [],\n      environment,\n      True\n    )"
+  let setup = "    // Sessions signed with SECRET_KEY_BASE and kept in the database.\n    let assert Ok(keys) = session.keys_from_env()\n    let assert Ok(store) = session.sqlite_store(db)\n    let settings = match environment {\n      server.Environment.Production -> session.defaults()\n      _ -> session.local()\n    }\n    let assert Ok(sessions) = session.server(settings, keys, store)\n    // Sign up, sign in and password reset, from hotspur/accounts.\n    let users = accounts.setup(db, keys)\n"
+  let starter = "  app.Ready(" + call + ")"
+  let admin_opening = "  app.SQLite(fn(db) {\n"
+  let body = match #(
+    string.contains(source, starter),
+    string.contains(source, admin_opening) && string.contains(source, call)
+  ) {
+    #(True, _) -> Some(
+      string.replace(
+        source,
+        starter,
+        admin_opening + setup + "    " + wired_call + "\n  })"
+      )
+    )
+    #(False, True) -> Some(
+      source
+      |> string.replace(admin_opening, admin_opening + setup)
+      |> string.replace(call, string.replace(wired_call, "\n    ", "\n      "))
+    )
+    _ -> None
+  }
+  match body {
+    Some(updated) -> Some(_imports(updated))
+    None -> None
+  }
+}
+
+/// What to add when `application.pooka` has a shape of its own.
+by_hand(path: String) -> List(String) {
+  [
+    "Wire accounts into " + path + " by hand: inside app.SQLite(fn(db) { ... }),",
+    "  let assert Ok(keys) = session.keys_from_env()",
+    "  let assert Ok(store) = session.sqlite_store(db)",
+    "  let assert Ok(sessions) = session.server(session.local(), keys, store)",
+    "  let users = accounts.setup(db, keys)",
+    "then add users.routes() to the routes and sessions.middleware() to the middleware."
+  ]
+}
+
+_imports(source: String) -> String {
+  let wanted = [
+    "import hotspur/accounts\n",
+    "import hotspur/session\n",
+    "import pooka/list\n"
+  ]
+  let missing = list.filter(wanted, fn(line) { !string.contains(source, line) })
+  string.replace(
+    source,
+    "import hotspur/app\n",
+    "import hotspur/app\n" + string.join(missing, "")
+  )
+}
+
+_name() -> Result(String, String) {
+  let source = result.map_error(file.read("pooka.toml"), fn(_) {
+    "Run this in a Hotspur project, where pooka.toml is"
+  })?
+  match tome.parse(source) {
+    Ok(parsed) -> match tome.get(parsed, "name") {
+      Some(tome.TString(found)) -> Ok(found)
+      _ -> Error("pooka.toml has no name")
+    }
+    Error(_) -> Error("pooka.toml is not valid TOML")
+  }
+}
+
+_write(path: String, text: String) -> Result(Nil, String) {
+  result.map_error(file.write(path, text), fn(_) { "Could not write " + path })
+}

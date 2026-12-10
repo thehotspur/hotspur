@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Create a starter from templates embedded in the Hotspur executable.
+
+module project
+
+import hotspur/cli/spurs
+import hotspur/cli/version
+import hotspur/config
+import hotspur/errors
+import pooka/env
+import pooka/file
+import pooka/list
+import pooka/otp/system
+import pooka/path
+import pooka/result
+import pooka/string
+
+/// Reserve the project directory before writing any files.
+create(name: String, api: Bool) -> Result(Nil, String) {
+  let _ = _validate(name)?
+  let local = local_checkout()
+  let _ = result.map_error(file.create_directory(name), fn(_) {
+    "Could not create " + name + ". Choose a name for a new directory."
+  })?
+  _write(name, files(name, api, local))?
+  // Each app gets its own development key, written where Git never sees it.
+  _write(name, [#(".env", local_env(config.generate_secret()))])
+}
+
+/// The Hotspur checkout this CLI runs from: `HOTSPUR_PATH`, or the
+/// checkout around the CLI's own escript, if there is one.
+local_checkout() -> Option(String) {
+  match env.get("HOTSPUR_PATH") {
+    Ok(Some(found)) if found != "" -> Some(found)
+    _ -> _checkout()
+  }
+}
+
+/// The `hotspur = ...` value a new project or spur depends on: the local
+/// checkout when the CLI runs from one, or the Hex range compatible with
+/// this CLI.
+hotspur_dependency() -> String {
+  _dependency(local_checkout())
+}
+
+_dependency(local: Option(String)) -> String {
+  match local {
+    None -> version.dependency()
+    Some(path) -> "{ path = \"" + string.replace(
+      string.replace(path, "\\", "\\\\"),
+      "\"",
+      "\\\""
+    ) + "\" }"
+  }
+}
+
+/// The `.env` a new project starts with: its development signing key.
+local_env(secret: String) -> String {
+  "# Local settings and secrets for development. Git ignores this file; see\n# .env.example for every setting Hotspur reads.\n\n# Signs sessions, forms and admin sign-ins. Keep it private. Production needs\n# its own key in the server's environment: generate one with hotspur secret.\nSECRET_KEY_BASE=" + secret + "\n"
+}
+
+_validate(name: String) -> Result(Nil, String) {
+  let reserved = [
+    "actor",
+    "as",
+    "assert",
+    "be",
+    "break",
+    "class",
+    "continue",
+    "echo",
+    "else",
+    "enum",
+    "external",
+    "fn",
+    "if",
+    "import",
+    "interface",
+    "is",
+    "let",
+    "loop",
+    "match",
+    "module",
+    "native",
+    "new",
+    "panic",
+    "self",
+    "super",
+    "test",
+    "todo",
+    "var",
+    "with",
+    "pooka",
+    "erlang",
+    "elixir",
+    "gleam",
+    "stdlib",
+    "otp",
+    "hotspur",
+    "whiplash",
+    "sqliter",
+    "pooka_http",
+    "pooka_otp",
+    "pooka_stdlib"
+  ]
+  match string.to_list(name) {
+    [first, ..rest] if first >= 97 && first <= 122 -> {
+      let valid = list.all(rest, fn(c) {
+        c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 95
+      })
+      match valid && string.length(name) <= 64 && !list.contains(reserved, name) {
+        True -> Ok(Nil)
+        False -> Error("Invalid project name: " + name)
+      }
+    }
+    _ -> Error("Invalid project name: " + name)
+  }
+}
+
+_write(root: String, entries: List(#(String, String))) -> Result(Nil, String) {
+  match entries {
+    [] -> Ok(Nil)
+    [#(relative, content), ..rest] -> {
+      let path = root + "/" + relative
+      let pieces = string.split(path, "/")
+      let parent = pieces |> list.reverse |> list.drop(1) |> list.reverse |> string.join(
+        "/"
+      )
+      let _ = result.map_error(file.create_directories(parent), fn(_) {
+        "Could not create " + parent
+      })?
+      let _ = result.map_error(file.write(path, content), fn(_) {
+        "Could not write " + path
+      })?
+      _write(root, rest)
+    }
+  }
+}
+
+/// List starter files. Local paths support testing before Hotspur is on Hex.
+files(name: String, api: Bool, local: Option(String)) -> List(#(String, String)) {
+  let prefix = "src/" + name + "/"
+  let dependency = _dependency(local)
+  let norman = "\">= 1.0.0 and < 2.0.0\""
+  // The development tools are a spur beside Hotspur's checkout. Until
+  // spurs are in the catalogue, only a local checkout can add them.
+  let tools = match #(api, local) {
+    #(True, Some(found)) -> Some(found + "/../backstage")
+    _ -> None
+  }
+  let manifest = "name = \"" + name + "\"\nversion = \"1.0.0\"\n\n[dependencies]\nhotspur = " + dependency + "\nnorman = " + norman
+    + "\npooka_stdlib = \">= 0.6.0 and < 1.0.0\"\npooka_json = \">= 1.0.0 and < 2.0.0\"\npooka_http = \">= 1.0.0 and < 2.0.0\"\npooka_otp = \">= 1.4.0 and < 2.0.0\"\nwhiplash = \">= 1.1.0 and < 2.0.0\"\nsqliter = \">= 1.0.0 and < 2.0.0\"\n"
+  let manifest = match tools {
+    None -> manifest
+    Some(found) -> {
+      let listed = spurs.with_spur(
+        manifest,
+        "backstage",
+        "{ path = \"" + found + "\" }"
+      )
+      let assert Ok(synced) = spurs.with_block(
+        listed,
+        ["backstage"],
+        ["backstage = { path = \"" + found + "\" }"]
+      )
+      synced
+    }
+  }
+  let welcome = match api {
+    True -> "False"
+    False -> "True"
+  }
+  let entry = "//// Start the Hotspur application.\nmodule main\n\nimport hotspur/app\nimport " + name + "/application\n\nmain() {\n  app.run(application.configure)\n}\n"
+  let profile = match api {
+    True -> ".as_api()"
+    False -> ""
+  }
+  let application = match #(api, tools) {
+    #(True, None) -> "//// Add middleware and supervised workers to this application.\nmodule application\n\nimport hotspur as server\nimport hotspur/app\nimport " + name + "/routes\n\nconfigure(environment: server.Environment) -> app.Configuration {\n  app.Ready(server.Application(routes.all(), [], [], environment, " + welcome + ")" + profile + ")\n}\n"
+    #(True, Some(_)) -> "//// Add middleware and supervised workers to this application.\n//// In development, the API docs are at /docs.\nmodule application\n\nimport hotspur as server\nimport hotspur/app\nimport backstage\nimport " + name + "/routes\n\nconfigure(environment: server.Environment) -> app.Configuration {\n  let routes = backstage.mount(\"/dev\", \"/docs\", \"" + name + " API\", routes.all(), environment)\n  app.Ready(server.Application(routes, [], [], environment, " + welcome + ")" + profile + ")\n}\n"
+    #(False, _) -> "//// Add middleware and supervised workers to this application.\nmodule application\n\nimport hotspur as server\nimport hotspur/app\nimport pooka/json.{JString}\nimport " + name + "/routes\n\nconfigure(environment: server.Environment) -> app.Configuration {\n  // Values every template can use. A page's own fields win.\n  let shared = server.ViewData(fn(_request) {\n    [#(\"app_name\", JString(\"" + name + "\"))]\n  })\n  app.Ready(server.Application(routes.all(), [shared], [], environment, " + welcome + ")" + profile + ")\n}\n"
+  }
+  let routes = match api {
+    True -> "//// Register JSON API routes here.\nmodule routes\n\nimport hotspur as app\nimport " + name + "/controllers/home_controller.{Home}\nimport pooka/json.{JObject, JString}\n// hotspur:imports\n// hotspur:api\n\nall() -> List(app.Route) {\n  let schema = JObject([#(\"type\", JString(\"array\")), #(\"items\", JObject([]))])\n  [\n  // hotspur:routes\n    app.get(\"/\", Home().index).named(\"Home.index\").documented(app.Contract(\"Starter response\", schema, None))\n  ]\n}\n"
+    False -> "//// Hotspur supplies the development welcome page until the app registers GET /.\n//// Uncomment the controller import and register app.get(\"/\", Home().index).named(\"Home.index\") in all().\nmodule routes\n\nimport hotspur as app\n// import " + name + "/controllers/home_controller.{Home}\n// hotspur:imports\n\nall() -> List(app.Route) {\n  [\n  // hotspur:routes\n  ]\n}\n"
+  }
+  let action = match api {
+    True -> "class Home {\n  index(_request: http.Request) -> http.Response {\n    http.json(200, \"[]\")\n  }\n}\n"
+    False -> "import hotspur/view\n\nclass Home {\n  index(_request: http.Request) -> http.Response {\n    view.controller(\"" + name + "\", \"home\").render(\"index\", [])\n  }\n}\n"
+  }
+  let common = [
+    #("pooka.toml", manifest),
+    #(
+      ".gitignore",
+      "/build\n*.beam\n*.ez\nerl_crash.dump\n.DS_Store\n/storage/*\n!/storage/.gitkeep\n/.env\n/tmp\n"
+    ),
+    #(
+      "README.md",
+      "# " + name + "\n\nRun `hotspur serve` to start locally on port 4000.\nEdit `src/" + name + "/application.pooka` to add middleware or configure startup resources.\nRun `hotspur routes` to inspect routes. Scaffold a resource to add its model, migration and tests.\n\nSettings live in `config/<environment>.toml`. Copy `.env.example` to `.env`\nfor local secrets such as a `DATABASE_URL`; `.env` stays out of Git and is\nread in development only. It already holds this app's development\n`SECRET_KEY_BASE`. Production needs its own: generate one with\n`hotspur secret` and set it in the server's environment.\n"
+    ),
+    #("config/development.toml", configuration(name, "development")),
+    #("config/test.toml", configuration(name, "test")),
+    #("config/production.toml", configuration(name, "production")),
+    #(".env.example", example_env(name)),
+    #("src/main.pooka", entry),
+    #(prefix + "application.pooka", application),
+    #(prefix + "routes.pooka", routes),
+    #(
+      prefix + "controllers/home_controller.pooka",
+      "//// Starter GET action. Register it in routes.pooka.\nmodule home_controller\n\nimport pooka/http\n\n" + action
+    ),
+    #("priv/migrations/.gitkeep", ""),
+    #("storage/.gitkeep", ""),
+    #(
+      "priv/seeds.sql",
+      "-- Add development seed statements here. Run hotspur db seed explicitly.\n"
+    )
+  ]
+  match api {
+    True -> common
+    False -> list.concat(common, list.concat(
+      [
+        #(
+          "assets/css/app.css",
+          "body { font-family: system-ui, sans-serif; }\n"
+        ),
+        #("assets/js/app.js", "// Add browser behaviour here.\n"),
+        #(prefix + "views/layouts/app.tuck.html", layout("{{ app_name }}")),
+        #(
+          prefix + "views/home/index.tuck.html",
+          "{% extends \"layouts/app.tuck.html\" %}\n{% block content %}\n  <main>\n    <h1>Your application home</h1>\n  </main>\n{% endblock %}\n"
+        )
+      ],
+      errors.files()
+    ))
+  }
+}
+
+/// The application layout every HTML view extends. Pages fill its `title`,
+/// `head` and `content` blocks; `title` defaults to `default_title`.
+layout(default_title: String) -> String {
+  "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>{% block title %}" + default_title + "{% endblock %}</title>\n  <link rel=\"stylesheet\" href=\"/assets/css/app.css\">\n  {% block head %}{% endblock %}\n</head>\n<body>\n  {% block content %}{% endblock %}\n  <script src=\"/assets/js/app.js\" defer></script>\n</body>\n</html>\n"
+}
+
+/// A configuration file for an environment, with every setting explained.
+configuration(name: String, environment: String) -> String {
+  let header = match environment {
+    "production" -> "# Production configuration for " + name + ".\n#\n# Settings are read in this order, the first found winning:\n#   1. environment variables, such as PORT or DATABASE_URL\n#   2. this file\n#   3. Hotspur's defaults\n# .env is not read in production: set secrets in the server's environment.\n"
+    "test" -> "# Test configuration for " + name + ". Tests use an in-memory database,\n# fresh for every connection.\n"
+    _ -> "# Development configuration for " + name + ".\n#\n# Settings are read in this order, the first found winning:\n#   1. environment variables, such as PORT or DATABASE_URL\n#   2. .env in the project root (copy .env.example to start one)\n#   3. this file\n#   4. Hotspur's defaults\n# Keep passwords and keys in .env or the environment, never in this file.\n"
+  }
+  let server = match environment {
+    "test" -> ""
+    "production" -> "\n[server]\n# The port to listen on. Env: PORT.\nport = 4000\n# The interface to listen on. \"127.0.0.1\" serves this machine only, as\n# behind a reverse proxy on the same host; \"0.0.0.0\" listens on every IPv4\n# interface and \"::\" on every interface. Env: HOST.\nhost = \"127.0.0.1\"\n# Behind a reverse proxy that ends TLS, believe its X-Forwarded-Proto and\n# X-Forwarded-Host, so sessions and CSRF checks see the browser's https\n# address. Only when every request comes through the proxy.\n# trust_proxy = true\n"
+    _ -> "\n[server]\n# The port to listen on. `hotspur serve --port N` overrides it. Env: PORT.\nport = 4000\n# The interface to listen on. \"127.0.0.1\" keeps the app on this machine;\n# \"0.0.0.0\" listens on every IPv4 interface and \"::\" on every interface.\n# Env: HOST.\nhost = \"127.0.0.1\"\n"
+  }
+  let path = match environment {
+    "test" -> "\":memory:\""
+    _ -> "\"storage/" + environment + ".sqlite3\""
+  }
+  let relative = match environment {
+    "production" -> "relative to build/prod/site, where the staged app runs"
+    _ -> "relative to the project root"
+  }
+  let database = "\n[database]\n# sqlite, postgres or mysql. A DATABASE_URL sets it from its scheme.\nadapter = \"sqlite\"\n# The SQLite file, " + relative + ".\n# Env: HOTSPUR_DATABASE.\npath = " + path + "\n# For PostgreSQL or MySQL, give a URL instead of a path. Put it in\n# DATABASE_URL rather than here when it holds a password:\n# url = \"postgres://postgres@127.0.0.1:5432/" + name + "_" + environment + "\"\n# url = \"mysql://root@127.0.0.1:3306/" + name + "_" + environment + "\"\n# Connections to keep open, for adapters that pool. Env: DATABASE_POOL.\n# pool = 5\n"
+  let secrets = match environment {
+    "test" -> ""
+    "production" -> "\n# Sessions and forms are signed with SECRET_KEY_BASE. Set it in the server's\n# environment, never here; the app refuses to start without it. Generate one\n# with: hotspur secret\n"
+    _ -> "\n# Sessions and forms are signed with SECRET_KEY_BASE, which hotspur new\n# wrote to .env. Generate another with: hotspur secret\n"
+  }
+  let limits = match environment {
+    "test" -> ""
+    _ -> "\n[limits]\n# How much one request may ask of the server. The values shown are the\n# defaults; uncomment a line to change it.\n#\n# The largest request body, in bytes. A larger declared length is refused\n# with 413 before the body is read. A route can accept less with\n# route.limit_body(bytes).\n# max_body = 1048576\n# Milliseconds to receive a request, or to wait on an idle connection (408).\n# request_timeout = 30000\n# Connections open at once; more are refused.\n# max_connections = 1024\n# Handlers running at once; more get 503 with Retry-After. 0 turns it off.\n# max_requests = 512\n# Milliseconds one handler may run before it is stopped with 503.\n# 0 turns it off.\n# handler_timeout = 30000\n\n[uploads]\n# Routes declared with app.upload stream multipart files into this\n# directory, one private folder per request, removed when the action\n# returns unless it kept a file with upload.keep. Keep it outside public/.\n# directory = \"tmp/uploads\"\n# The largest upload, in bytes; a route can change it with limit_body.\n# An upload must also arrive within request_timeout.\n# max_bytes = 10485760\n# Files, and parts of any kind, in one upload (413 beyond them).\n# max_files = 8\n# max_parts = 64\n# Uploads arriving at once; more get 503 with Retry-After.\n# max_concurrent = 16\n# Bytes all uploads in progress may hold on disk (507 beyond it).\n# 0 turns it off.\n# max_disk = 1073741824\n"
+  }
+  let site = match environment {
+    "test" -> ""
+    _ -> "\n[site]\n# The site's canonical address, for feeds and sitemaps.\n# Env: SITE_URL.\n# url = \"https://example.com\"\n"
+  }
+  header + server + database + limits + site + secrets
+}
+
+/// `.env.example`: every variable Hotspur reads, commented out, to copy to
+/// `.env`.
+example_env(name: String) -> String {
+  "# Copy this file to .env for local settings and secrets. .env stays out of\n# Git and is read in development only; production reads real environment\n# variables. A variable already set in your shell wins over .env, and .env\n# wins over config/development.toml.\n\n# The server.\n# PORT=4000\n# HOST=127.0.0.1\n\n# The database. Leave these unset to use [database] in\n# config/development.toml.\n# DATABASE_URL=postgres://postgres:password@127.0.0.1:5432/" + name + "_development\n# DATABASE_URL=mysql://root:password@127.0.0.1:3306/" + name + "_development\n# HOTSPUR_DATABASE=storage/development.sqlite3\n# DATABASE_POOL=5\n\n# Signs sessions, forms and admin sign-ins. Every app needs one, and\n# production refuses to start without it. hotspur new wrote one to .env;\n# generate another with: hotspur secret\n# SECRET_KEY_BASE=\n# Earlier keys, comma-separated, still accepted while you rotate to a new one.\n# SECRET_KEY_BASE_PREVIOUS=\n\n# The admin panel, when the app mounts it with backoffice.mount, turns on only\n# when ADMIN_PASSWORD is set (12 characters or more). ADMIN_USER defaults\n# to admin.\n# ADMIN_USER=admin\n# ADMIN_PASSWORD=\n\n# Add your app's own settings below and read them with config.env(\"NAME\").\n"
+}
+
+// The development escript is exported to <checkout>/build/hotspur; failing
+// that, the current directory may be the checkout.
+_checkout() -> Option(String) {
+  let roots = match system.script_path() {
+    Some(script) -> [path.dirname(path.dirname(script)), "."]
+    None -> ["."]
+  }
+  _find_checkout(roots)
+}
+
+_find_checkout(roots: List(String)) -> Option(String) {
+  match roots {
+    [] -> None
+    [root, ..rest] -> match file.is_file(
+      path.join([root, "src", "hotspur.pooka"]),
+    ) {
+      Ok(True) -> match path.absolute(root) {
+        Ok(found) -> Some(found)
+        Error(_) -> None
+      }
+      _ -> _find_checkout(rest)
+    }
+  }
+}

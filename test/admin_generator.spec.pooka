@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module admin_generator_test
+
+import hotspur/cli/admin_generator
+import pooka/string
+
+test "the generated panel registers each table before its marker" {
+  let source = admin_generator.panel_source("book_shop", ["books", "staff"])
+  assert string.contains(source, "\"Book shop admin\"")
+  assert string.contains(
+    source,
+    "      sqlite.table(db, \"books\"),\n      sqlite.table(db, \"staff\"),\n      // hotspur:admin\n"
+  )
+  assert string.contains(source, "module admin_panel")
+  let empty = admin_generator.panel_source("shop", [])
+  assert string.contains(empty, "    [\n      // hotspur:admin\n    ]")
+}
+
+test "titles read like names" {
+  assert admin_generator.names_title("shop") == "Shop"
+  assert admin_generator.names_title("book_shop") == "Book shop"
+}

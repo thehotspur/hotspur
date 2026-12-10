@@ -1,0 +1,602 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// An application's configuration, from four places, the first that has
+//// a value winning:
+////
+//// 1. the process environment (`PORT`, `DATABASE_URL`, ...);
+//// 2. `.env` in the project root, in development only, for local secrets
+////    that stay out of Git;
+//// 3. `config/<environment>.toml`, for ordinary settings kept in Git;
+//// 4. Hotspur's defaults.
+////
+//// | Setting | TOML | Environment | Default |
+//// | --- | --- | --- | --- |
+//// | Listen port | `[server] port` | `PORT` | 4000 |
+//// | Listen address | `[server] host` | `HOST` | `127.0.0.1` |
+//// | Trust a reverse proxy's forwarded headers | `[server] trust_proxy` | | false |
+//// | Database kind | `[database] adapter` | from `DATABASE_URL` | `sqlite` |
+//// | SQLite file | `[database] path` | `HOTSPUR_DATABASE` | |
+//// | Server database | `[database] url` | `DATABASE_URL` | |
+//// | MySQL TLS CA bundle | `[database] mysql_tls_ca_file` | `DATABASE_MYSQL_TLS_CA_FILE` | |
+//// | Connection pool | `[database] pool` | `DATABASE_POOL` | 5 |
+//// | Canonical site address | `[site] url` | `SITE_URL` | |
+//// | Signing key | | `SECRET_KEY_BASE` | required in production |
+//// | Earlier signing keys | | `SECRET_KEY_BASE_PREVIOUS` | |
+//// | Largest request body | `[limits] max_body` | | 1 MiB |
+//// | Time to receive a request | `[limits] request_timeout` | | 30 s |
+//// | Open connections | `[limits] max_connections` | | 1024 |
+//// | Handlers running at once | `[limits] max_requests` | | 512 |
+//// | Time for one handler | `[limits] handler_timeout` | | 30 s |
+//// | Upload directory | `[uploads] directory` | | `tmp/uploads` |
+//// | Largest upload | `[uploads] max_bytes` | | 10 MiB |
+//// | Files in one upload | `[uploads] max_files` | | 8 |
+//// | Parts in one upload | `[uploads] max_parts` | | 64 |
+//// | Uploads at once | `[uploads] max_concurrent` | | 16 |
+//// | Disk for uploads in progress | `[uploads] max_disk` | | 1 GiB |
+////
+//// Read anything else an app needs, such as an API key, with `env`.
+
+module config
+
+import envolve
+import hotspur/context
+import loggit
+import pooka/crypto
+import pooka/encoding
+import pooka/env as process
+import pooka/file
+import pooka/http
+import pooka/int
+import pooka/list
+import pooka/result
+import pooka/string
+import tome
+
+/// Where the server listens, and whether a reverse proxy in front of it
+/// may say what scheme and host the browser used (see `hotspur/security`).
+class Server(host: String, port: Int, trust_proxy: Bool)
+
+/// A PostgreSQL or MySQL server, as a database URL describes it.
+class Connection(
+  host: String,
+  port: Int,
+  user: String,
+  password: String,
+  name: String
+)
+
+enum Adapter {
+  Sqlite,
+  Postgres,
+  Mysql
+}
+
+/// The database: a SQLite file at `path`, or a server `connection`, with a
+/// pool size for adapters that pool.
+class Database(
+  adapter: Adapter,
+  path: String,
+  connection: Option(Connection),
+  pool: Int
+) {
+  mysql_tls_ca_file() -> Option(String) {
+    None
+  }
+}
+
+class _DatabaseTls is Database {
+  let ca_file: String
+
+  new(
+    adapter: Adapter,
+    path: String,
+    connection: Option(Connection),
+    pool: Int,
+    ca_file: String
+  ) {
+    super.new(adapter, path, connection, pool)
+    self.ca_file = ca_file
+  }
+
+  mysql_tls_ca_file() -> Option(String) {
+    Some(ca_file)
+  }
+}
+
+/// How much a request may ask of the server. Sizes are bytes and times
+/// milliseconds; a `max_requests` or `handler_timeout` of 0 turns that limit
+/// off.
+class Limits(
+  max_body: Int,
+  request_timeout: Int,
+  max_connections: Int,
+  max_requests: Int,
+  handler_timeout: Int
+)
+
+/// The limits a new app starts with.
+default_limits() -> Limits {
+  Limits(1048576, 30000, 1024, 512, 30000)
+}
+
+/// Where upload routes put files while a request runs, and how much they
+/// may take. `max_bytes` is the default body limit of an upload route; the
+/// others hold for every upload. A `max_disk` of 0 turns that limit off.
+class Uploads(
+  directory: String,
+  max_bytes: Int,
+  max_files: Int,
+  max_parts: Int,
+  max_concurrent: Int,
+  max_disk: Int
+)
+
+/// The upload settings a new app starts with.
+default_uploads() -> Uploads {
+  Uploads("tmp/uploads", 10485760, 8, 64, 16, 1073741824)
+}
+
+/// An environment's configuration, from `config/<environment>.toml` and
+/// the environment variables that override it.
+class Config(
+  environment: String,
+  server: Server,
+  database: Database,
+  secret: Option(String),
+  limits: Limits,
+  uploads: Uploads,
+  site_url: Option(String)
+)
+
+/// The configuration of the environment the app runs in: production when
+/// `HOTSPUR_ENV=production`, as the staged build's launcher sets it, and
+/// development otherwise.
+current() -> Result(Config, String) {
+  load(current_environment())
+}
+
+/// `production` or `development`, from `HOTSPUR_ENV`.
+current_environment() -> String {
+  match process.get("HOTSPUR_ENV") {
+    Ok(Some("production")) -> "production"
+    Ok(Some("test")) -> "test"
+    _ -> "development"
+  }
+}
+
+/// The configuration of a named environment: `development`, `test` or
+/// `production`.
+load(environment: String) -> Result(Config, String) {
+  let _ = match environment {
+    "development" | "test" | "production" -> Ok(Nil)
+    _ -> Error(
+      "Unknown environment " + environment + ". Use development, test or production."
+    )
+  }?
+  let path = "config/" + environment + ".toml"
+  let toml = match file.read(path) {
+    Ok(text) -> result.map_error(tome.parse(text), fn(problem) {
+      "Invalid TOML in " + path + ": " + tome.describe(problem)
+    })
+    Error(_) -> Ok(tome.TTable([]))
+  }?
+  let source = _source(environment)?
+  from(environment, toml, source, path)
+}
+
+/// Build a configuration from parsed TOML and a variable source. `load`
+/// calls this; tests can call it with their own values.
+from(environment: String, toml: tome.Toml, source: envolve.Source, path: String) -> Result(
+  Config,
+  String
+) {
+  let lookup = fn(name: String) {
+    match source.get(name) {
+      Ok(Some(found)) if found != "" -> Some(found)
+      _ -> None
+    }
+  }
+  let table = fn(name: String) {
+    match tome.get(toml, name) {
+      Some(found) -> found
+      None -> tome.TTable([])
+    }
+  }
+  let server = table("server")
+  let database = table("database")
+  let port = match lookup("PORT") {
+    Some(text) -> result.map_error(int.parse(text), fn(_) {
+      "PORT must be a number"
+    })
+    None -> Ok(match tome.get(server, "port") {
+      Some(tome.TInt(number)) -> number
+      _ -> 4000
+    })
+  }?
+  let _ = match port > 0 && port <= 65535 {
+    True -> Ok(Nil)
+    False -> Error(
+      "The port must be between 1 and 65535, in " + path + " or PORT"
+    )
+  }?
+  let host = match lookup("HOST") {
+    Some(found) -> found
+    None -> match tome.get(server, "host") {
+      Some(tome.TString(found)) -> found
+      _ -> "127.0.0.1"
+    }
+  }
+  let trust_proxy = match tome.get(server, "trust_proxy") {
+    Some(tome.TBool(found)) -> Ok(found)
+    None -> Ok(False)
+    Some(_) -> Error("[server] trust_proxy must be true or false in " + path)
+  }?
+  let url = match lookup("DATABASE_URL") {
+    Some(found) -> Some(found)
+    None -> match tome.get(database, "url") {
+      Some(tome.TString(found)) -> Some(found)
+      _ -> None
+    }
+  }
+  let declared = match tome.get(database, "adapter") {
+    Some(tome.TString(name)) -> Some(name)
+    _ -> None
+  }
+  let adapter = match #(url, declared) {
+    #(Some(found), _) -> _scheme(found)
+    #(None, Some(name)) -> _adapter(name)
+    #(None, None) -> Ok(Adapter.Sqlite)
+  }?
+  let pool = match lookup("DATABASE_POOL") {
+    Some(text) -> match int.parse(text) {
+      Ok(size) if size > 0 -> Ok(size)
+      _ -> Error("DATABASE_POOL must be a positive number")
+    }
+    None -> match tome.get(database, "pool") {
+      Some(tome.TInt(size)) if size > 0 -> Ok(size)
+      Some(_) -> Error("[database] pool must be a positive number in " + path)
+      None -> Ok(5)
+    }
+  }?
+  let mysql_tls_ca_file = match #(
+    lookup("DATABASE_MYSQL_TLS_CA_FILE"),
+    tome.get(database, "mysql_tls_ca_file")
+  ) {
+    #(Some(file), _) | #(None, Some(tome.TString(file))) if string.trim(file) != "" -> Ok(
+      Some(file)
+    )
+    #(None, None) -> Ok(None)
+    _ -> Error("The MySQL TLS CA file must be a nonempty path")
+  }?
+  let #(sqlite_path, connection) = match adapter {
+    Adapter.Sqlite -> {
+      let file = match #(lookup("HOTSPUR_DATABASE"), url) {
+        #(Some(found), _) -> Ok(found)
+        #(None, Some(found)) -> Ok(_sqlite_path(found))
+        #(None, None) -> match tome.get(database, "path") {
+          Some(tome.TString(found)) -> Ok(found)
+          _ -> Error(
+            "Set [database] path in " + path + ", or HOTSPUR_DATABASE, for a SQLite database"
+          )
+        }
+      }?
+      Ok(#(file, None))
+    }
+    _ -> match url {
+      Some(found) -> {
+        let parsed = connection(found)?
+        Ok(#("", Some(parsed)))
+      }
+      None -> Error(
+        "Set DATABASE_URL, or [database] url in " + path + ", for a " + adapter_name(
+          adapter
+        ) + " database"
+      )
+    }
+  }?
+  let limits = _limits(table("limits"), path)?
+  let uploads = _uploads(table("uploads"), path)?
+  let site_url = match #(lookup("SITE_URL"), tome.get(table("site"), "url")) {
+    #(Some(found), _) -> site_url(found)
+    #(None, Some(tome.TString(found))) -> site_url(found)
+    #(None, None) -> Ok(None)
+    #(None, Some(_)) -> Error("[site] url must be text in " + path)
+  }?
+  let database: Database = match mysql_tls_ca_file {
+    Some(file) -> _DatabaseTls(adapter, sqlite_path, connection, pool, file)
+    None -> Database(adapter, sqlite_path, connection, pool)
+  }
+  Ok(Config(
+    environment,
+    Server(host, port, trust_proxy),
+    database,
+    lookup("SECRET_KEY_BASE"),
+    limits,
+    uploads,
+    site_url
+  ))
+}
+
+_number(table: tome.Toml, section: String, path: String) -> fn(
+  String,
+  Int,
+  Int
+) -> Result(Int, String) {
+  fn(key: String, fallback: Int, least: Int) {
+    match tome.get(table, key) {
+      None -> Ok(fallback)
+      Some(tome.TInt(number)) if number >= least -> Ok(number)
+      Some(_) -> Error(
+        "[" + section + "] " + key + " must be a whole number of at least " + int.to_string(
+          least
+        ) + " in " + path
+      )
+    }
+  }
+}
+
+_uploads(table: tome.Toml, path: String) -> Result(Uploads, String) {
+  let defaults = default_uploads()
+  let read = _number(table, "uploads", path)
+  let directory = match tome.get(table, "directory") {
+    None -> Ok(defaults.directory)
+    Some(tome.TString(found)) if found != "" -> Ok(found)
+    Some(_) -> Error("[uploads] directory must be a path in " + path)
+  }?
+  let max_bytes = read("max_bytes", defaults.max_bytes, 1)?
+  let max_files = read("max_files", defaults.max_files, 0)?
+  let max_parts = read("max_parts", defaults.max_parts, 1)?
+  let max_concurrent = read("max_concurrent", defaults.max_concurrent, 1)?
+  let max_disk = read("max_disk", defaults.max_disk, 0)?
+  Ok(
+    Uploads(
+      directory,
+      max_bytes,
+      max_files,
+      max_parts,
+      max_concurrent,
+      max_disk
+    )
+  )
+}
+
+_limits(table: tome.Toml, path: String) -> Result(Limits, String) {
+  let defaults = default_limits()
+  let read = _number(table, "limits", path)
+  let max_body = read("max_body", defaults.max_body, 0)?
+  let request_timeout = read("request_timeout", defaults.request_timeout, 1)?
+  let max_connections = read("max_connections", defaults.max_connections, 1)?
+  let max_requests = read("max_requests", defaults.max_requests, 0)?
+  let handler_timeout = read("handler_timeout", defaults.handler_timeout, 0)?
+  Ok(
+    Limits(
+      max_body,
+      request_timeout,
+      max_connections,
+      max_requests,
+      handler_timeout
+    )
+  )
+}
+
+// One key for the life of this node, for development without
+// SECRET_KEY_BASE. The boolean says whether this call made it.
+_development_secret() -> #(String, Bool) {
+  let candidate = generate_secret()
+  let key = context.once("development_secret", fn() { candidate })
+  #(key, key == candidate)
+}
+
+/// A new signing key: 64 random bytes, written as 128 hex digits. This is
+/// what `hotspur secret` prints.
+generate_secret() -> String {
+  encoding.to_hex(crypto.random_bytes(64))
+}
+
+/// The keys that sign sessions, CSRF-protected forms and admin sign-ins:
+/// `SECRET_KEY_BASE`, then any in `SECRET_KEY_BASE_PREVIOUS`
+/// (comma-separated). Each needs at least 32 bytes.
+///
+/// Production refuses to run without one. In development and tests, a
+/// missing key is replaced by one made for this run, with a warning:
+/// sign-ins then end when the server restarts. `hotspur new` writes a key
+/// to `.env`, so new apps never need that.
+secret_keys() -> Result(List(String), String) {
+  keys_for(current_environment())
+}
+
+/// `secret_keys` for a named environment.
+keys_for(environment: String) -> Result(List(String), String) {
+  let previous = match env("SECRET_KEY_BASE_PREVIOUS") {
+    Some(listed) -> list.filter(
+      list.map(string.split(listed, ","), string.trim),
+      fn(key) { key != "" }
+    )
+    None -> []
+  }
+  let keys = match #(env("SECRET_KEY_BASE"), environment) {
+    #(Some(current), _) -> Ok([current, ..previous])
+    #(None, "production") -> Error(
+      "Set SECRET_KEY_BASE in the server's environment. Generate one with: hotspur secret"
+    )
+    #(None, _) -> {
+      let #(key, made) = _development_secret()
+      let _ = match made {
+        True -> loggit.log(
+          loggit.Level.Warning,
+          "SECRET_KEY_BASE is not set, so sign-ins end when the server restarts. Add one to .env: hotspur secret",
+          []
+        )
+        False -> Nil
+      }
+      Ok([key, ..previous])
+    }
+  }?
+  match list.find(keys, fn(key) { string.byte_size(key) < 32 }) {
+    Some(_) -> Error(
+      "SECRET_KEY_BASE and SECRET_KEY_BASE_PREVIOUS need at least 32 bytes each. Generate one with: hotspur secret"
+    )
+    None -> Ok(keys)
+  }
+}
+
+/// The canonical address of a site, as feeds and sitemaps write it:
+/// `https://` or `http://`, a host, and no trailing slash.
+site_url(text: String) -> Result(Option(String), String) {
+  let trimmed = string.trim(text)
+  let trimmed = _without_slash(trimmed)
+  match string.starts_with(trimmed, "https://") || string.starts_with(
+    trimmed,
+    "http://"
+  ) {
+    False -> Error(
+      "[site] url and SITE_URL must start with https:// or http://"
+    )
+    True -> match string.contains(trimmed, "?") || string.contains(trimmed, "#") || string.contains(
+      trimmed,
+      " "
+    ) {
+      True -> Error(
+        "[site] url must be a plain address, without a query or fragment"
+      )
+      False -> Ok(Some(trimmed))
+    }
+  }
+}
+
+// Without the trailing slash, so paths join with one.
+_without_slash(text: String) -> String {
+  match string.ends_with(text, "/") {
+    True -> _without_slash(string.drop_end(text, 1))
+    False -> text
+  }
+}
+
+/// A variable from the process environment or, in development, `.env`.
+/// Use it for settings Hotspur does not know, such as an API key.
+env(name: String) -> Option(String) {
+  match _source(current_environment()) {
+    Ok(source) -> match source.get(name) {
+      Ok(found) -> found
+      Error(_) -> None
+    }
+    Error(_) -> None
+  }
+}
+
+/// The name an adapter is written with in configuration.
+adapter_name(adapter: Adapter) -> String {
+  match adapter {
+    Adapter.Sqlite -> "sqlite"
+    Adapter.Postgres -> "postgres"
+    Adapter.Mysql -> "mysql"
+  }
+}
+
+/// Read a server database URL:
+/// `postgres://user:password@host:5432/name` or `mysql://...`. The port
+/// defaults to the adapter's own; the user and password may be left out and
+/// are percent-decoded.
+connection(url: String) -> Result(Connection, String) {
+  let adapter = _scheme(url)?
+  let default_port = match adapter {
+    Adapter.Mysql -> 3306
+    _ -> 5432
+  }
+  let assert Some(#(_, rest)) = string.split_once(url, "://")
+  let rest = match string.split_once(rest, "?") {
+    Some(#(before, _)) -> before
+    None -> rest
+  }
+  // The password may itself contain `@`, so the host follows the last one.
+  let #(credentials, location) = match list.reverse(string.split(rest, "@")) {
+    [after, ..before] if before != [] -> #(
+      string.join(list.reverse(before), "@"),
+      after
+    )
+    _ -> #("", rest)
+  }
+  let #(user, password) = match string.split_once(credentials, ":") {
+    Some(#(name, secret)) -> #(name, secret)
+    None -> #(credentials, "")
+  }
+  let #(address, name) = match string.split_once(location, "/") {
+    Some(#(before, after)) -> #(before, after)
+    None -> #(location, "")
+  }
+  let #(host, port) = match string.split_once(address, ":") {
+    Some(#(before, after)) -> match int.parse(after) {
+      Ok(number) -> Ok(#(before, number))
+      Error(_) -> Error("The port in DATABASE_URL must be a number")
+    }
+    None -> Ok(#(address, default_port))
+  }?
+  match #(host, name) {
+    #("", _) -> Error(
+      "DATABASE_URL needs a host, as in postgres://user@localhost/app"
+    )
+    #(_, "") -> Error(
+      "DATABASE_URL needs a database name after the host, as in .../app"
+    )
+    _ -> Ok(Connection(
+      host,
+      port,
+      _decoded(user),
+      _decoded(password),
+      _decoded(name)
+    ))
+  }
+}
+
+// `.env` is a development convenience. Production reads real environment
+// variables only, so a stray file on a server changes nothing.
+_source(environment: String) -> Result(envolve.Source, String) {
+  match #(environment, file.exists(".env")) {
+    #("development", Ok(True)) -> result.map_error(
+      envolve.load(".env"),
+      fn(problem) {
+        match problem.line {
+          Some(line) -> ".env line " + int.to_string(line) + ": " + problem.message
+          None -> ".env: " + problem.message
+        }
+      }
+    )
+    _ -> Ok(envolve.system())
+  }
+}
+
+_scheme(url: String) -> Result(Adapter, String) {
+  match string.split_once(url, ":") {
+    Some(#("postgres", _)) | Some(#("postgresql", _)) -> Ok(Adapter.Postgres)
+    Some(#("mysql", _)) | Some(#("mariadb", _)) -> Ok(Adapter.Mysql)
+    Some(#("sqlite", _)) -> Ok(Adapter.Sqlite)
+    _ -> Error(
+      "DATABASE_URL must start with postgres://, mysql:// or sqlite:"
+    )
+  }
+}
+
+_adapter(name: String) -> Result(Adapter, String) {
+  match name {
+    "sqlite" -> Ok(Adapter.Sqlite)
+    "postgres" | "postgresql" -> Ok(Adapter.Postgres)
+    "mysql" | "mariadb" -> Ok(Adapter.Mysql)
+    _ -> Error("[database] adapter must be sqlite, postgres or mysql")
+  }
+}
+
+// `sqlite:storage/app.sqlite3` or `sqlite:///absolute/path.sqlite3`.
+_sqlite_path(url: String) -> String {
+  let rest = string.drop_start(url, string.length("sqlite:"))
+  match string.starts_with(rest, "//") {
+    True -> string.drop_start(rest, 2)
+    False -> rest
+  }
+}
+
+_decoded(text: String) -> String {
+  match http.percent_decode(text) {
+    Ok(decoded) -> decoded
+    Error(_) -> text
+  }
+}

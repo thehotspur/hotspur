@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Refresh the browser while `hotspur serve` runs.
+////
+//// Pages get a small script that listens to `/__hotspur/reload` with
+//// server-sent events. A code change restarts the app: the stream drops,
+//// the script reconnects, and the new server's greeting reloads the page. A
+//// view edit needs no restart, so the app watches its views and assets: an
+//// edited template reloads the page and an edited stylesheet is swapped in
+//// place. A build error keeps the last server running, so nothing reloads
+//// and the page stays as it was. None of this exists outside development.
+//// Curtain watches the files.
+
+module live_reload
+
+import curtain.{Folder}
+import hotspur/context
+import pooka/bit_array
+import pooka/http
+import pooka/list
+import pooka/otp
+import pooka/otp/group
+import pooka/string
+import whiplash/body
+
+// One watcher per node polls the files that change without a restart and
+// tells every subscribed process which paths changed. Subscribers belong to
+// a process group, so a closed browser tab is forgotten on its own.
+_changes() -> group.Group(List(String)) {
+  context.once("reload_changes", fn() { group.new("hotspur reload") })
+}
+
+// Where to look: folders, whether to look inside their subfolders, and
+// the file name endings that matter (none for every file).
+_watched() -> List(Folder) {
+  [
+    Folder("src", True, [".tuck.html", ".tuck"]),
+    Folder("assets", True, []),
+    Folder("priv/static", False, [".html"]),
+  ]
+}
+
+/// The path the browser script listens to.
+path() -> String {
+  "/__hotspur/reload"
+}
+
+/// Start watching the files that change without a restart. Curtain looks
+/// every 300 ms and reports a burst of edits once it has settled.
+start() -> Nil {
+  let _ = context.once("reload_watcher", fn() {
+    curtain.start(
+      _watched(),
+      curtain.Options(300, 50, curtain.Detection.Contents, ["build", ".git"]),
+      fn(changes) {
+        let _ = group.broadcast(_changes(), "changes", curtain.all(changes))
+        Nil
+      }
+    )
+  })
+  Nil
+}
+
+/// The event stream for a browser, when the request asks for it.
+stream(request: http.Request) -> Option(body.Stream) {
+  match #(request.method, request.path == path()) {
+    #(http.Get, True) -> Some(
+      body.Stream(200, body.event_headers(), fn(output) {
+        group.join(_changes(), "changes")
+        // A short retry brings the page back quickly after a restart.
+        let _ = output.event(
+          body.Event("ready", None, Some("hello"), Some(400))
+        )?
+        _forward(output)
+      })
+    )
+    _ -> None
+  }
+}
+
+// Wait for changes, with a comment every 15 seconds so idle connections
+// stay open. A failed write means the tab closed.
+_forward(output: body.Output) -> Result(Nil, String) {
+  match otp.receive(group.inbox(_changes()), 15000) {
+    None -> {
+      let _ = output.heartbeat("waiting")?
+      _forward(output)
+    }
+    Some(paths) -> {
+      let _ = output.event(body.Event(
+        string.join(paths, "\n"),
+        None,
+        Some(kind(paths)),
+        None
+      ))?
+      _forward(output)
+    }
+  }
+}
+
+/// What a set of changed paths means for an open page: `css` when every
+/// change is a stylesheet, which can be swapped in place, and `page`
+/// otherwise.
+kind(paths: List(String)) -> String {
+  match paths != [] && list.all(paths, fn(changed) {
+    string.ends_with(changed, ".css")
+  }) {
+    True -> "css"
+    False -> "page"
+  }
+}
+
+/// Add the script to an HTML response, before its closing body tag. Pages
+/// with `<meta name="hotspur-reload" content="off">` or a sandboxing
+/// content security policy are left alone.
+inject(response: http.Response) -> http.Response {
+  let html = match response.header("content-type") {
+    Some(media) -> string.starts_with(string.lowercase(media), "text/html")
+    None -> False
+  }
+  // A sandboxed page cannot run the script, so leave it as it is (the mail
+  // preview frames messages this way).
+  let sandboxed = match response.header("content-security-policy") {
+    Some(policy) -> string.contains(string.lowercase(policy), "sandbox")
+    None -> False
+  }
+  let html = html && !sandboxed
+  match #(html, bit_array.to_string(response.body)) {
+    #(True, Ok(page)) -> {
+      let updated = match string.contains(
+        page,
+        "<meta name=\"hotspur-reload\" content=\"off\">"
+      ) {
+        True -> page
+        False -> match string.contains(page, "</body>") {
+          True -> _before_last(page, "</body>", script())
+          False -> page + script()
+        }
+      }
+      http.Response(response.status, response.headers, <<updated:utf8>>)
+    }
+    _ -> response
+  }
+}
+
+_before_last(text: String, marker: String, addition: String) -> String {
+  let parts = string.split(text, marker)
+  let count = list.length(parts)
+  let head = string.join(list.take(parts, count - 1), marker)
+  let assert Some(last) = list.last(parts)
+  head + addition + marker + last
+}
+
+/// The browser side: reload after a restart or a view edit, and swap a
+/// changed stylesheet without reloading.
+script() -> String {
+  // Marked once: page navigation keeps this script running rather than
+  // starting a second connection with every swap.
+  "<script data-hotspur-once>(()=>{let seen=false,lost=false;const source=new EventSource(\"" + path() + "\");" +
+  "source.addEventListener(\"hello\",()=>{if(lost)location.reload();seen=true;});" +
+  "source.addEventListener(\"page\",()=>location.reload());" +
+  "source.addEventListener(\"css\",(event)=>{const paths=event.data.split(\"\\n\");" +
+  "for(const link of document.querySelectorAll('link[rel=\"stylesheet\"]')){const url=new URL(link.href,location.href);" +
+  "if(paths.some((changed)=>url.pathname===\"/\"+changed)){url.searchParams.set(\"hotspur\",Date.now());link.href=url.href;}}});" +
+  "source.onerror=()=>{if(seen)lost=true;};})();</script>"
+}

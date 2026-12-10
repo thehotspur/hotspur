@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// The default static error pages distributed with Hotspur.
+////
+//// `hotspur new` writes them to `priv/static/<status>.html`, where an app
+//// can change them. `hotspur errors` brings the default ones up to date:
+//// a page carrying the default marker, or one generated before markers
+//// existed, is rewritten; a page the app has made its own is left alone.
+
+module errors
+
+import hotspur/theme
+import pooka/file
+import pooka/int
+import pooka/list
+import pooka/string
+
+/// The statuses Hotspur has a default error page for.
+supported() -> List(Int) {
+  [
+    400,
+    401,
+    403,
+    404,
+    405,
+    408,
+    409,
+    410,
+    413,
+    415,
+    422,
+    429,
+    500,
+    501,
+    502,
+    503,
+    504
+  ]
+}
+
+/// The comment that marks a page as Hotspur's default, safe to refresh.
+marker() -> String {
+  "<!-- hotspur:default-error-page -->"
+}
+
+/// What `refresh` did with one page.
+class Refreshed(path: String, action: String)
+
+/// Write each missing default page and rewrite each one that is still a
+/// default, keeping pages the app has changed.
+refresh() -> List(Refreshed) {
+  list.map(supported(), fn(status) {
+    let target = path(status)
+    let fresh = page(status)
+    match file.read(target) {
+      Error(_) -> match file.write(target, fresh) {
+        Ok(Nil) -> Refreshed(target, "created")
+        Error(_) -> Refreshed(target, "could not be written")
+      }
+      Ok(current) if current == fresh -> Refreshed(target, "already current")
+      Ok(current) -> match is_default(current) {
+        False -> Refreshed(target, "kept: it has been customised")
+        True -> match file.write(target, fresh) {
+          Ok(Nil) -> Refreshed(target, "updated")
+          Error(_) -> Refreshed(target, "could not be written")
+        }
+      }
+    }
+  })
+}
+
+/// Whether a page is one of Hotspur's defaults: it carries the marker, or
+/// it is a default from before the marker, which had exactly the default
+/// heading and button and nothing else of the app's.
+is_default(html: String) -> Bool {
+  string.contains(html, marker()) || {
+    string.contains(html, "<header class=\"top\"><div><small>Error ") &&
+    string.contains(html, "<p><a class=\"button\" href=\"/\">Back home</a></p>") &&
+    !string.contains(html, "<script")
+  }
+}
+
+/// Each default error page and where it belongs in an app, for
+/// generators to write.
+files() -> List(#(String, String)) {
+  list.map(supported(), fn(status) { #(path(status), page(status)) })
+}
+
+/// Where an app keeps its page for `status`: `priv/static/404.html`.
+path(status: Int) -> String {
+  "priv/static/" + int.to_string(status) + ".html"
+}
+
+/// The default page for a status, in Hotspur's shared look. Its own CSS is
+/// inline, so the page shows the same when the app's assets cannot load.
+page(status: Int) -> String {
+  let #(title, sentence) = match status {
+    400 -> #("Bad request", "The request could not be understood.")
+    401 -> #("Sign in required", "You need to sign in to see this page.")
+    403 -> #("Forbidden", "You do not have access to this page.")
+    404 -> #(
+      "Page not found",
+      "The page you asked for is not here. It may have moved, or the address may be mistyped."
+    )
+    405 -> #(
+      "Method not allowed",
+      "This page does not accept the requested HTTP method."
+    )
+    408 -> #(
+      "Request timeout",
+      "The request took too long to arrive. Please try again."
+    )
+    409 -> #(
+      "Conflict",
+      "The request conflicts with the current state of this page. Reload it and try again."
+    )
+    410 -> #("Gone", "This page has been removed and will not come back.")
+    413 -> #(
+      "Content too large",
+      "The request is larger than this site accepts."
+    )
+    415 -> #(
+      "Unsupported media type",
+      "This page does not accept the kind of content that was sent."
+    )
+    429 -> #(
+      "Too many requests",
+      "You have sent a lot of requests in a short time. Please wait a moment and try again."
+    )
+    422 -> #(
+      "Unprocessable content",
+      "The submitted information could not be processed."
+    )
+    500 -> #(
+      "Internal server error",
+      "Something went wrong on our side. Please try again in a moment."
+    )
+    501 -> #(
+      "Not implemented",
+      "This site does not support what the request asked for."
+    )
+    502 -> #(
+      "Bad gateway",
+      "The site could not reach a service it depends on. Please try again shortly."
+    )
+    504 -> #(
+      "Gateway timeout",
+      "A service this site depends on took too long to answer. Please try again shortly."
+    )
+    503 -> #(
+      "Service unavailable",
+      "The site is unavailable for a moment. Please try again shortly."
+    )
+    _ -> #("Request failed", "The request could not be completed.")
+  }
+  let code = int.to_string(status)
+  "<!doctype html>\n" + marker() + "\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>" +
+  title + "</title>\n  <style>\n" + theme.css() + "  </style>\n</head>\n<body>\n  <header class=\"top\"><div><small>Error " +
+  code + "</small><h1>" + title + "</h1></div></header>\n  <main class=\"sheet\">\n    <p class=\"lede\">" +
+  sentence + "</p>\n    <p><a class=\"button\" href=\"/\">Back home</a></p>\n  </main>\n</body>\n</html>\n"
+}

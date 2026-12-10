@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Sign in through the application's session middleware. The application
+//// verifies credentials and supplies a stable identity and permission policy.
+
+module auth
+
+import hotspur/session
+import pooka/bit_array
+import pooka/crypto
+import pooka/hash
+import pooka/http
+import pooka/list
+import pooka/string
+import pooka/uri
+
+// Compare digests, so the time taken says nothing about the length or the
+// first differing byte of a password.
+_same(left: String, right: String) -> Bool {
+  crypto.equal(
+    hash.sha256(bit_array.from_string(left)),
+    hash.sha256(bit_array.from_string(right)),
+  )
+}
+
+/// Compare both submitted credentials before accepting a login.
+matches(
+  user: String,
+  password: String,
+  expected_user: String,
+  expected_password: String
+) -> Bool {
+  let user_ok = _same(user, expected_user)
+  let password_ok = _same(password, expected_password)
+  user_ok && password_ok
+}
+
+/// The signed-in user's identity, from the session.
+user() -> Option(String) {
+  session.get("user_id")
+}
+
+/// Call after verifying credentials. Rotate the session on sign-in.
+sign_in(identity: String) -> Result(Nil, String) {
+  match identity {
+    "" -> Error("An identity is required")
+    _ -> {
+      session.rotate()?
+      session.put("user_id", identity)
+    }
+  }
+}
+
+/// Sign the user out: the session ends and its cookie expires.
+sign_out() -> Nil {
+  session.clear()
+}
+
+/// Run a protected action after checking the signed-in user's permission.
+authorize(
+  login_path: String,
+  permits: fn(String) -> Bool,
+  action: fn(String) -> http.Response
+) -> http.Response {
+  match user() {
+    Some(identity) -> match permits(identity) {
+      True -> action(identity)
+      False -> http.text(403, "Not allowed")
+    }
+    None -> http.redirect(login_path)
+  }
+}
+
+/// Wrap an action so only signed-in people reach it. Anyone else goes to
+/// `/sign-in`, which brings them back here afterwards.
+required(action: fn(http.Request) -> http.Response) -> fn(http.Request) -> http.Response {
+  required_at("/sign-in", action)
+}
+
+/// `required`, sending people to `login_path` instead.
+required_at(
+  login_path: String,
+  action: fn(http.Request) -> http.Response
+) -> fn(http.Request) -> http.Response {
+  fn(request: http.Request) {
+    match user() {
+      Some(_) -> action(request)
+      None -> {
+        let here = match request.query {
+          Some(query) -> request.path + "?" + query
+          None -> request.path
+        }
+        // Only a page a GET can show is worth coming back to.
+        match request.method {
+          http.Get -> http.redirect(
+            login_path + "?return_to=" + uri.percent_encode(here)
+          )
+          _ -> http.redirect(login_path)
+        }
+      }
+    }
+  }
+}
+
+/// Where to go after signing in: the request's `return_to`, when it is a
+/// path on this site, or `fallback`.
+return_to(request: http.Request, fallback: String) -> String {
+  match request.query_param("return_to") {
+    Some(path) if local_path(path) -> path
+    _ -> fallback
+  }
+}
+
+/// Whether `path` stays on this site: it starts with one `/`, and has no
+/// backslash or control character a browser might read as another host.
+local_path(path: String) -> Bool {
+  string.starts_with(path, "/") && !string.starts_with(path, "//") && !string.contains(
+    path,
+    "\\"
+  ) && !list.any(string.to_list(path), fn(c) { c < 32 || c == 127 })
+}

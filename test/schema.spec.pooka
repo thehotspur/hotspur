@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module schema_test
+
+import hiccup.{FieldError}
+import hotspur/schema
+import pooka/bit_array
+import pooka/http
+import pooka/json.{JArray, JBool, JFloat, JInt, JObject, JString, Json}
+import pooka/string
+
+_book() -> Json {
+  JObject([
+    #("type", JString("object")),
+    #("required", JArray([JString("title"), JString("year")])),
+    #("additionalProperties", JBool(False)),
+    #("properties", JObject([
+      #(
+        "title",
+        JObject(
+          [
+            #("type", JString("string")),
+            #("minLength", JInt(1)),
+            #("maxLength", JInt(5))
+          ]
+        )
+      ),
+      #(
+        "year",
+        JObject(
+          [
+            #("type", JString("integer")),
+            #("minimum", JInt(1450)),
+            #("maximum", JInt(2100))
+          ]
+        )
+      ),
+      #(
+        "format",
+        JObject([#("enum", JArray([JString("paper"), JString("ebook")]))])
+      ),
+      #(
+        "rating",
+        JObject([#("type", JString("number")), #("maximum", JFloat(5.0))])
+      ),
+      #("tags", JObject([
+        #("type", JString("array")),
+        #("maxItems", JInt(2)),
+        #("items", JObject([#("type", JString("string"))]))
+      ]))
+    ]))
+  ])
+}
+
+_request(content_type: String, body: String) -> http.Request {
+  http.default_request().with_header("content-type", content_type).with_body(
+    <<body:utf8>>
+  )
+}
+
+_text(response: http.Response) -> String {
+  let assert Ok(text) = bit_array.to_string(response.body)
+  text
+}
+
+test "a value that fits the schema has no errors" {
+  let value = JObject([
+    #("title", JString("Dune")),
+    #("year", JInt(1965)),
+    #("format", JString("paper")),
+    #("rating", JFloat(4.5)),
+    #("tags", JArray([JString("desert")]))
+  ])
+  assert schema.check(_book(), value) == []
+}
+
+test "each broken rule points at its field" {
+  let value = JObject([
+    #("title", JString("")),
+    #("format", JString("scroll")),
+    #("rating", JInt(9)),
+    #("tags", JArray([JString("a"), JInt(2), JString("c")])),
+    #("isbn", JString("x"))
+  ])
+  assert schema.check(_book(), value) == [
+    FieldError("#/year", "is required"),
+    FieldError("#/title", "must be at least 1 character long"),
+    FieldError("#/format", "must be one of \"paper\", \"ebook\""),
+    FieldError("#/rating", "must be at most 5.0"),
+    FieldError("#/tags", "must have at most 2 items"),
+    FieldError("#/tags/1", "must be a string"),
+    FieldError("#/isbn", "is not allowed")
+  ]
+}
+
+test "types, lengths and bounds are checked" {
+  let value = JObject(
+    [#("title", JString("Piranesi")), #("year", JString("2020"))]
+  )
+  assert schema.check(_book(), value) == [
+    FieldError("#/title", "must be at most 5 characters long"),
+    FieldError("#/year", "must be an integer")
+  ]
+  assert schema.check(_book(), JArray([])) == [
+    FieldError("#", "must be an object")
+  ]
+  let early = JObject([#("title", JString("Odes")), #("year", JInt(1200))])
+  assert schema.check(_book(), early) == [
+    FieldError("#/year", "must be at least 1450")
+  ]
+}
+
+test "a key with a slash is escaped in its pointer" {
+  let closed = JObject(
+    [#("type", JString("object")), #("additionalProperties", JBool(False))]
+  )
+  assert schema.check(closed, JObject([#("a/b~c", JInt(1))])) ==
+  [FieldError("#/a~1b~0c", "is not allowed")]
+}
+
+test "a request body is decoded and checked, or refused as a problem" {
+  let good = schema.body(
+    _request(
+      "application/json; charset=utf-8",
+      "{\"title\":\"Dune\",\"year\":1965}"
+    ),
+    _book()
+  )
+  let assert Ok(_) = good
+  let assert Error(form) = schema.body(
+    _request("text/plain", "title=Dune"),
+    _book()
+  )
+  assert form.status == 415
+  assert form.header("content-type") == Some("application/problem+json")
+  let assert Error(broken) = schema.body(
+    _request("application/json", "{\"title\":"),
+    _book()
+  )
+  assert broken.status == 400
+  assert string.contains(
+    _text(broken),
+    "\"detail\":\"The body is not valid JSON: "
+  )
+  let assert Error(invalid) = schema.body(
+    _request("application/json", "{\"title\":\"Dune\"}"),
+    _book()
+  )
+  assert invalid.status == 422
+  assert string.contains(
+    _text(invalid),
+    "{\"pointer\":\"#/year\",\"detail\":\"is required\"}"
+  )
+}
+
+test "deeply nested JSON is refused before it is built" {
+  let deep = string.repeat("[", 200) + string.repeat("]", 200)
+  let request = http.default_request().with_method(http.Post()).with_header(
+    "content-type",
+    "application/json"
+  ).with_body(<<deep:utf8>>)
+  let assert Error(response) = schema.body(
+    request,
+    JObject([#("type", JString("array"))])
+  )
+  assert response.status == 400
+  let assert Ok(text) = response.text()
+  assert string.contains(text, "depth")
+}

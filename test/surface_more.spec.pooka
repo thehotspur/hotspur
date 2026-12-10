@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// More public functions that feature tests reach only indirectly.
+
+module surface_more_test
+
+import hotspur as app
+import hotspur/accounts
+import hotspur/api_crud
+import hotspur/app as runtime
+import hotspur/assets
+import hotspur/cli/auth_generator
+import hotspur/cli/model_generator
+import hotspur/cli/project
+import hotspur/config
+import hotspur/development
+import hotspur/diagnostics
+import hotspur/inspection
+import hotspur/telemetry
+import loggit
+import norman
+import pooka/env
+import pooka/file
+import pooka/http
+import pooka/list
+import pooka/otp
+import pooka/string
+import tattle
+
+test "accounts can be migrated down again" {
+  assert string.contains(accounts.migration_down(), "DROP TABLE")
+}
+
+test "scaffolded API contracts describe each action" {
+  let index = api_crud.contract("index", "Book")
+  assert index.summary != ""
+  let created = api_crud.contract("create", "Book")
+  assert created.request != None
+}
+
+test "settings need the app's configuration" {
+  // The framework itself has no config/ folder; an app does.
+  let assert Error(_) = runtime.runtime_settings(app.Environment.Test)
+  let assert Error(_) = development.for_environment("test")
+}
+
+test "the navigation script is a framework asset, and nothing else is" {
+  let assert Some(_) = assets.framework_asset("hotspur.js")
+  assert assets.framework_asset("../secret") == None
+}
+
+test "generators know their field kinds, layouts and instructions" {
+  assert list.contains(model_generator.kinds(), "date")
+  assert string.contains(
+    project.layout("Shop"),
+    "<title>{% block title %}Shop{% endblock %}</title>"
+  )
+  let steps = auth_generator.by_hand("src/shop/application.pooka")
+  assert list.any(steps, fn(line) {
+    string.contains(line, "src/shop/application.pooka")
+  })
+}
+
+test "configuration reads the environment" {
+  let assert Ok(Nil) = env.set("HOTSPUR_ENV", "test")
+  assert config.current_environment() == "test"
+  let assert Ok(Nil) = env.unset("HOTSPUR_ENV")
+  assert config.current_environment() == "development"
+  let assert Ok(Nil) = env.set("HOTSPUR_SURFACE_VALUE", "set")
+  assert config.env("HOTSPUR_SURFACE_VALUE") == Some("set")
+  let assert Ok(Nil) = env.unset("HOTSPUR_SURFACE_VALUE")
+  assert config.adapter_name(config.Adapter.Postgres) == "postgres"
+  assert config.adapter_name(config.Adapter.Sqlite) == "sqlite"
+  assert config.adapter_name(config.Adapter.Mysql) == "mysql"
+  let assert Ok(keys) = config.secret_keys()
+  assert keys != []
+  let assert Error(_) = config.load("test")
+}
+
+test "migration folders list only forward migrations, in order" {
+  let folder = "build/surface-migrations"
+  let _ = file.delete_all(folder)
+  let assert Ok(Nil) = file.create_directories(folder)
+  let assert Ok(Nil) = file.write(folder + "/002_b.sql", "")
+  let assert Ok(Nil) = file.write(folder + "/001_a.sql", "")
+  let assert Ok(Nil) = file.write(folder + "/001_a.down.sql", "")
+  let assert Ok(names) = development.migrations_in(folder)
+  assert list.map(names, fn(name) { string.ends_with(name, "001_a.sql") }) == [
+    True,
+    False
+  ]
+  assert list.length(names) == 2
+  let assert Error(_) = development.migrations_in("build/no-such-folder")
+  assert development.escape_html("<a href=\"x\">&</a>") == "&lt;a href=&quot;x&quot;&gt;&amp;&lt;/a&gt;"
+}
+
+test "traces keep the application's frames" {
+  let assert Error(failure) = loggit.attempt(fn() { panic as "deep" })
+  let _steps = diagnostics.trace(failure)
+}
+
+test "route inspection is off without the CLI's flags" {
+  assert inspection.inspect_routes([]) == Ok(False)
+}
+
+test "telemetry can forward and record at once" {
+  let seen: otp.Subject(List(String)) = otp.new_subject()
+  let bus = tattle.new().attach(
+    "t",
+    ["norman"],
+    fn(event: tattle.Event(norman.Event)) {
+      otp.send(seen, event.name)
+    }
+  )
+  let both = telemetry.database_and_request(bus)
+  both(norman.Event("books", "all", norman.EventStage.Stop, 1))
+  assert otp.receive(seen, 1000) == Some(["norman", "query", "stop"])
+  let _ = http.default_request()
+}

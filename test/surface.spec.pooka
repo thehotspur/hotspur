@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Public functions of Hotspur's runtime modules that the feature tests
+// reach only indirectly.
+
+module surface_test
+
+import cookiejar
+import hotspur as app
+import hotspur/app as runtime
+import hotspur/auth
+import hotspur/budget
+import hotspur/channel
+import hotspur/config
+import hotspur/diagnostics
+import hotspur/errors
+import hotspur/form
+import hotspur/inspection
+import hotspur/navigation
+import hotspur/regions
+import hotspur/resources
+import hotspur/schema
+import hotspur/security
+import hotspur/session
+import hotspur/theme
+import hotspur/upload
+import hotspur/view
+import pooka/bit_array
+import pooka/env
+import pooka/http
+import pooka/json.{JArray, JObject, JString}
+import pooka/list
+import pooka/otp
+import pooka/otp/atomics
+import pooka/string
+import whiplash
+import whiplash/body
+
+_request(path: String) -> http.Request {
+  let assert Ok(request) = http.get("http://127.0.0.1" + path)
+  request
+}
+
+_handle(routes: List(app.Route)) -> fn(http.Request) -> http.Response {
+  app.handler(app.Application(routes, [], [], app.Environment.Test, False))
+}
+
+test "named routes for every method pass their parameters" {
+  let echo_id = fn(_request, params: app.Params) {
+    let assert Some(id) = params.get("id")
+    http.text(200, id)
+  }
+  let handle = _handle([
+    app.post_named("/books/:id", echo_id),
+    app.patch_named("/books/:id", echo_id),
+    app.delete_named("/books/:id", echo_id),
+  ])
+  let assert Ok(post) = http.post("http://127.0.0.1/books/7")
+  assert handle(post).text() == Ok("7")
+  let patch = post.with_method(http.Patch())
+  assert handle(patch).text() == Ok("7")
+  let delete = post.with_method(http.Delete())
+  assert handle(delete).text() == Ok("7")
+}
+
+test "resource actions map to their conventional routes" {
+  let text = fn(body) { fn(_request) { http.text(200, body) } }
+  let with_id = fn(body) {
+    fn(_request, params: app.Params) {
+      let assert Some(id) = params.get("isbn")
+      http.text(200, body + " " + id)
+    }
+  }
+  let routes = app.resource("/books", "isbn", "Books", [
+    app.index(text("index")),
+    app.edit(with_id("edit")),
+    app.destroy(with_id("destroy")),
+    app.update_form(with_id("update form")),
+    app.destroy_form(with_id("destroy form")),
+    app.collection_get("search", text("search")),
+  ])
+  let handle = _handle(routes)
+  assert handle(_request("/books")).text() == Ok("index")
+  assert handle(_request("/books/9/edit")).text() == Ok("edit 9")
+  assert handle(_request("/books/search")).text() == Ok("search")
+  let assert Ok(post) = http.post("http://127.0.0.1/books/9")
+  assert handle(post).text() == Ok("update form 9")
+  assert handle(post.with_path("/books/9/delete")).text() == Ok(
+    "destroy form 9"
+  )
+  assert handle(post.with_method(http.Delete())).text() == Ok("destroy 9")
+}
+
+test "upload routes take files, and development streams are routes" {
+  let photos = app.upload_named("/photos/:id", fn(_request, _params) {
+    http.text(200, "ok")
+  })
+  assert photos.accepts_uploads()
+  let stream = app.development_stream("/dev/events", fn() { body.events([]) })
+  assert stream.path == "/dev/events"
+}
+
+test "handler_with applies the request limits" {
+  let slow = app.get("/slow", fn(_request) {
+    otp.sleep(1000)
+    http.text(200, "late")
+  })
+  let limits = config.Limits(1048576, 30000, 1024, 0, 20)
+  let handle = app.handler_with(
+    app.Application([slow], [], [], app.Environment.Test, False),
+    limits
+  )
+  assert handle(_request("/slow")).status == 503
+}
+
+test "the environment comes from HOTSPUR_ENV" {
+  let assert Ok(Nil) = env.set("HOTSPUR_ENV", "production")
+  assert runtime.environment() == app.Environment.Production
+  let assert Ok(Nil) = env.unset("HOTSPUR_ENV")
+  assert runtime.environment() == app.Environment.Development
+  assert runtime.environment_name(app.Environment.Test) == "test"
+  assert runtime.environment_name(app.Environment.Production) == "production"
+  assert runtime.environment_name(app.Environment.Development) == "development"
+}
+
+test "credentials compare in full and return paths stay on the site" {
+  assert auth.matches("ada", "secret", "ada", "secret")
+  assert !auth.matches("ada", "secret", "ada", "Secret")
+  assert !auth.matches("bob", "secret", "ada", "secret")
+  assert auth.return_to(_request("/sign-in?return_to=%2Fbooks"), "/") == "/books"
+  assert auth.return_to(_request("/sign-in?return_to=%2F%2Fevil.example"), "/") == "/"
+  assert auth.return_to(_request("/sign-in"), "/home") == "/home"
+}
+
+test "sign-in state lives in the session" {
+  let key = "a secret of at least thirty-two bytes"
+  let assert Ok(sessions) = session.signed(session.local(), [key])
+  let routes = [
+    app.get("/in", fn(_request) {
+      let assert Ok(Nil) = auth.sign_in("ada")
+      http.text(200, "in")
+    }),
+    app.get("/who", fn(_request) {
+      auth.authorize(
+        "/sign-in",
+        fn(user) { user == "ada" },
+        fn(user) { http.text(200, user) }
+      )
+    }),
+    app.get("/out", fn(_request) {
+      auth.sign_out()
+      http.text(200, "out")
+    }),
+    app.get("/private", auth.required_at("/login", fn(_request) {
+      http.text(200, "secret")
+    })),
+  ]
+  let handle = app.handler(
+    app.Application(
+      routes,
+      [sessions.middleware()],
+      [],
+      app.Environment.Test,
+      False
+    )
+  )
+  assert handle(_request("/who")).status == 303
+  assert handle(_request("/private")).header("location") == Some(
+    "/login?return_to=%2Fprivate"
+  )
+  assert auth.user() == None
+  assert auth.sign_in("") == Error("An identity is required")
+  let assert Some(cookie) = handle(_request("/in")).header("set-cookie")
+  let assert [pair, ..] = string.split(cookie, ";")
+  let signed_in = fn(path) { _request(path).with_header("cookie", pair) }
+  assert handle(signed_in("/who")).text() == Ok("ada")
+  assert handle(signed_in("/private")).text() == Ok("secret")
+  let assert Some(expired) = handle(signed_in("/out")).header("set-cookie")
+  assert string.contains(expired, "Max-Age=0")
+}
+
+test "session keys come from the environment" {
+  let assert Ok(Nil) = env.set(
+    "HOTSPUR_SESSION_TEST",
+    "a secret of at least thirty-two bytes"
+  )
+  let assert Ok(_) = session.from_env(session.local(), "HOTSPUR_SESSION_TEST")
+  let assert Error(_) = session.from_env(
+    session.local(),
+    "HOTSPUR_MISSING_VARIABLE"
+  )
+  let assert Ok(Nil) = env.unset("HOTSPUR_SESSION_TEST")
+  let assert Ok(keys) = session.keys_from_env()
+  assert keys != []
+  let _ = cookiejar.local()
+}
+
+test "budget refusals and body checks" {
+  let counter = atomics.counter()
+  assert budget.admit(counter, 1, fn() { "ran" }) == Some("ran")
+  assert counter.get() == 0
+  let assert Ok(request) = http.post("http://127.0.0.1/api/notes")
+  let request = request.with_body(bit_array.from_string("12345"))
+  assert budget.body_within(request, 5)
+  assert !budget.body_within(request, 4)
+  assert budget.refuse(request, False, 413, "Too big").header("content-type") == Some(
+    "application/problem+json",
+  )
+  assert budget.refuse(_request("/page"), True, 503, "Busy").status == 503
+  budget.warn("A test warning", request)
+}
+
+test "channel inboxes and direct messages" {
+  channel.subscribe("surface")
+  channel.unsubscribe("surface")
+  assert channel.publish("surface", "e", "d") == 0
+  channel.tell(channel.inbox(), otp.me(), "hello", "you")
+  let assert Some(message) = channel.next(1000)
+  assert message.event == "hello"
+}
+
+test "security headers and the trust setting" {
+  security.trust_proxy(False)
+  assert !security.proxy_trusted()
+  let secured = security.headers(_request("/"), http.text(200, "ok"), False)
+  assert secured.header("x-content-type-options") == Some("nosniff")
+  assert secured.header("strict-transport-security") == None
+  security.trust_proxy(True)
+  assert security.proxy_trusted()
+  security.trust_proxy(False)
+}
+
+test "diagnostics keep the request's route and timings" {
+  let response = diagnostics.handle(_request("/books/7"), True, False, fn() {
+    diagnostics.route("/books/:id")
+    diagnostics.monitor("/dev/requests")
+    diagnostics.phase("Looked up the book")
+    diagnostics.query("books", "find", 1500, False)
+    assert diagnostics.route_pattern() == "/books/:id"
+    assert diagnostics.queries() == #(1, 1500)
+    assert diagnostics.request_id() != ""
+    assert diagnostics.wants_json()
+    assert diagnostics.failure_kind() == "Server error"
+    assert diagnostics.failure_detail() == None
+    http.text(200, "ok")
+  })
+  assert response.header("x-request-id") != None
+  assert diagnostics.json_request(_request("/api/books"))
+  assert !diagnostics.json_request(_request("/books"))
+  assert diagnostics.json_request(
+    _request("/books").with_header("accept", "application/json")
+  )
+}
+
+test "diagnostics turn failures into responses" {
+  let crashed = diagnostics.handle(_request("/api/x"), True, False, fn() {
+    diagnostics.controller(fn() -> http.Response { panic as "broken" })
+  })
+  assert crashed.status == 500
+  let missing = diagnostics.handle(_request("/api/missing"), True, False, fn() {
+    diagnostics.route_failure(404, "No route", [], ["GET /api/books"])
+  })
+  assert missing.status == 404
+  let configuration = diagnostics.handle(
+    _request("/api/x"),
+    False,
+    False,
+    fn() {
+      diagnostics.configuration()
+    }
+  )
+  assert configuration.status == 500
+  let rejected = diagnostics.handle(_request("/api/x"), False, False, fn() {
+    diagnostics.reject(
+      diagnostics.Problem(diagnostics.Kind.TemplateRender, "bad", None)
+    )
+  })
+  assert rejected.status == 500
+}
+
+test "default error pages carry their marker and paths" {
+  assert list.contains(errors.supported(), 404)
+  assert errors.path(404) == "priv/static/404.html"
+  assert string.contains(errors.page(404), errors.marker())
+  assert list.length(errors.files()) == list.length(errors.supported())
+}
+
+test "regions name their stream and media type" {
+  assert regions.media_type() == "application/vnd.hotspur.regions+json"
+  assert regions.event_name() == "hotspur:regions"
+  let op = regions.replace("feed", "<ul></ul>")
+  assert op.action == "replace"
+}
+
+test "views share data, find templates, and fall back to error pages" {
+  let shared = view.sharing([#("a", JString("1"))], fn() {
+    view.sharing([#("b", JString("2"))], fn() { view.shared() })
+  })
+  assert shared == [#("a", JString("1")), #("b", JString("2"))]
+  assert view.shared() == []
+  assert view.template_path("src/missing", "index") == "src/missing/index.tuck.html"
+  assert view.controller("shop", "books").directory == "src/shop/views/books"
+  assert view.error_page(404).status == 404
+  assert view.notfound().status == 404
+  let broken: Result(List(Int), Nil) = Error(Nil)
+  assert view.collection("missing", "books", broken, fn(_) { [] }).status == 500
+  let none: Result(Option(Int), Nil) = Ok(None)
+  assert view.record(
+    "missing",
+    none,
+    fn(_) { [] },
+    fn() { http.text(404, "gone") }
+  ).status == 404
+}
+
+test "forms give templates their values and errors" {
+  let #(values, errors) = form.view_data(
+    form.Fields([#("title", "Emma")]),
+    [#("title", "Too short")]
+  )
+  assert values == JObject([#("title", JString("Emma"))])
+  assert errors == JObject([#("title", JString("Too short"))])
+}
+
+test "small helpers" {
+  assert list.contains(resources.types(), "string")
+  assert schema.is_date("2026-02-28")
+  assert !schema.is_date("2026-02-30")
+  assert navigation.vary(http.html(200, "<p>ok</p>")).header("vary") != None
+  assert navigation.vary(http.text(200, "ok")).header("vary") == None
+  assert string.contains(theme.css(), "--accent")
+  assert inspection.package_name() == "hotspur"
+  assert config.site_url("https://example.com/") == Ok(
+    Some("https://example.com")
+  )
+  let assert Error(_) = config.site_url("example.com")
+  let assert Error(_) = config.site_url("")
+}
+
+test "upload servers widen the listener and gather other bodies" {
+  let widened = upload.widened(whiplash.options(0), 5000)
+  assert widened.max_body == 5000
+  let reader = body.Reader(fn(_) { Ok(None) })
+  let response = upload.gathered(
+    _request("/").with_header("content-length", "10"),
+    reader,
+    5,
+    config.default_limits(),
+    False,
+    fn(_request) { http.text(200, "read") }
+  )
+  assert response.status == 413
+  let fine = upload.gathered(
+    _request("/"),
+    reader,
+    5,
+    config.default_limits(),
+    False,
+    fn(_) {
+      http.text(200, "read")
+    }
+  )
+  assert fine.text() == Ok("read")
+  let _ = JArray([])
+}

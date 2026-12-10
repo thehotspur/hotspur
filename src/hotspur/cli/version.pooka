@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// The CLI's version, the dependency it writes into new projects, and a
+//// quiet check for a newer release.
+////
+//// Apps depend on Hotspur from Hex; the CLI itself comes from the GitHub
+//// releases, installed by `install.sh`. The update check only prints a notice. It never downloads or
+//// replaces anything, asks GitHub at most once a day, and stays silent when
+//// offline. Set HOTSPUR_NO_UPDATE_CHECK=1, or CI, to turn it off.
+
+module version
+
+import pooka/env
+import pooka/file
+import pooka/http
+import pooka/httpc
+import pooka/int
+import pooka/json
+import pooka/list
+import pooka/path
+import pooka/string
+import pooka/time
+
+/// This CLI's version. A test keeps it equal to `pooka.toml`.
+current() -> String {
+  "0.1.0"
+}
+
+/// The `hotspur = ...` value for a project made by this CLI: the Hex range
+/// of releases compatible with it.
+dependency() -> String {
+  "\"" + compatible(current()) + "\""
+}
+
+/// The Hex range compatible with `version`. Before 1.0 a minor release may
+/// break the API, so `0.3.1` allows `>= 0.3.1 and < 0.4.0`; from 1.0 on,
+/// `1.4.2` allows `>= 1.4.2 and < 2.0.0`.
+compatible(version: String) -> String {
+  match parse(version) {
+    Some(#(0, minor, patch)) -> ">= 0." + int.to_string(minor) + "." + int.to_string(
+      patch
+    ) + " and < 0." + int.to_string(minor + 1) + ".0"
+    Some(#(major, minor, patch)) -> ">= " + int.to_string(major) + "." + int.to_string(
+      minor
+    ) + "." + int.to_string(patch) + " and < " + int.to_string(major + 1) + ".0.0"
+    None -> ">= " + version
+  }
+}
+
+/// What `hotspur version` prints.
+line() -> String {
+  "hotspur " + current()
+}
+
+/// The numbers of a `MAJOR.MINOR.PATCH` version, with or without a leading
+/// `v`. Pre-releases such as `0.2.0-rc.1` are not offered as updates.
+parse(text: String) -> Option(#(Int, Int, Int)) {
+  let bare = _bare(string.trim(text))
+  match string.split(bare, ".") {
+    [major, minor, patch] -> match #(
+      int.parse(major),
+      int.parse(minor),
+      int.parse(patch)
+    ) {
+      #(Ok(a), Ok(b), Ok(c)) if a >= 0 && b >= 0 && c >= 0 -> Some(#(a, b, c))
+      _ -> None
+    }
+    _ -> None
+  }
+}
+
+/// Whether `latest` is a newer release than `installed`.
+newer(installed: String, latest: String) -> Bool {
+  match #(parse(installed), parse(latest)) {
+    #(Some(#(a, b, c)), Some(#(x, y, z))) -> x > a || x == a && y > b || x == a && y == b && z > c
+    _ -> False
+  }
+}
+
+/// The notice to print when `latest` is newer than this CLI, if it is.
+notice(latest: String) -> Option(String) {
+  match newer(current(), latest) {
+    True -> Some(
+      "Hotspur " + _bare(latest) + " is available (you have " + current() + "). Install it with:\n  curl -fsSL https://raw.githubusercontent.com/thehotspur/hotspur/main/install.sh | sh"
+    )
+    False -> None
+  }
+}
+
+/// The release tag in a GitHub "latest release" answer.
+tag_from(body: String) -> Option(String) {
+  match json.decode(body) {
+    Ok(value) -> match json.get(value, "tag_name") {
+      Some(json.JString(tag)) -> Some(tag)
+      _ -> None
+    }
+    Error(_) -> None
+  }
+}
+
+/// A day, in milliseconds: how long a looked-up release stays fresh.
+fresh_for() -> Int {
+  86400000
+}
+
+/// The cached latest release, written as `MILLISECONDS TAG`, if it is still
+/// fresh at `now`.
+cached(contents: String, now: Int) -> Option(String) {
+  match string.split(string.trim(contents), " ") {
+    [stamp, tag] -> match int.parse(stamp) {
+      Ok(at) if now - at >= 0 && now - at < fresh_for() -> Some(tag)
+      _ -> None
+    }
+    _ -> None
+  }
+}
+
+/// Whether the environment turns the update check off.
+disabled(lookup: fn(String) -> Option(String)) -> Bool {
+  list.any(["HOTSPUR_NO_UPDATE_CHECK", "CI"], fn(name) {
+    match lookup(name) {
+      Some(value) -> value != "" && value != "0" && value != "false"
+      None -> False
+    }
+  })
+}
+
+/// The notice for a newer release, if there is one. Uses the day-old cache
+/// when it can, asks GitHub otherwise, and answers `None` on any failure.
+check() -> Option(String) {
+  match disabled(_variable) {
+    True -> None
+    False -> {
+      let now = time.now().milliseconds
+      let file_name = _cache_file()
+      let known = match file_name {
+        Some(name) -> match file.read(name) {
+          Ok(contents) -> cached(contents, now)
+          Error(_) -> None
+        }
+        None -> None
+      }
+      let latest = match known {
+        Some(tag) -> Some(tag)
+        None -> match _ask_github() {
+          Some(tag) -> {
+            _remember(file_name, now, tag)
+            Some(tag)
+          }
+          None -> None
+        }
+      }
+      match latest {
+        Some(tag) -> notice(tag)
+        None -> None
+      }
+    }
+  }
+}
+
+_variable(name: String) -> Option(String) {
+  match env.get(name) {
+    Ok(found) -> found
+    Error(_) -> None
+  }
+}
+
+_bare(tag: String) -> String {
+  match string.starts_with(tag, "v") {
+    True -> string.drop_start(tag, 1)
+    False -> tag
+  }
+}
+
+// $XDG_CACHE_HOME/hotspur/latest-release, or ~/.cache/hotspur/latest-release.
+_cache_file() -> Option(String) {
+  let base = match _variable("XDG_CACHE_HOME") {
+    Some(found) if found != "" -> Some(found)
+    _ -> match env.home_directory() {
+      Ok(Some(home)) -> Some(path.join([home, ".cache"]))
+      _ -> None
+    }
+  }
+  match base {
+    Some(found) -> Some(path.join([found, "hotspur", "latest-release"]))
+    None -> None
+  }
+}
+
+_remember(file_name: Option(String), now: Int, tag: String) -> Nil {
+  match file_name {
+    Some(name) -> {
+      let _ = file.create_directories(path.dirname(name))
+      let _ = file.write(name, int.to_string(now) + " " + tag + "\n")
+      Nil
+    }
+    None -> Nil
+  }
+}
+
+// Two seconds at most: a slow network must not hold up the command.
+_ask_github() -> Option(String) {
+  match http.get(
+    "https://api.github.com/repos/thehotspur/hotspur/releases/latest"
+  ) {
+    Ok(request) -> {
+      let request = request.with_header("user-agent", "hotspur-cli").with_header(
+        "accept",
+        "application/vnd.github+json"
+      )
+      let options = httpc.defaults().with_timeout(2000).with_connect_timeout(
+        2000
+      )
+      match httpc.send_with(request, options) {
+        Ok(response) if response.status == 200 -> match response.text() {
+          Ok(body) -> tag_from(body)
+          Error(_) -> None
+        }
+        _ -> None
+      }
+    }
+    Error(_) -> None
+  }
+}

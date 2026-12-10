@@ -1,0 +1,591 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// `hotspur serve`: run the application, rebuild it when its code
+//// changes, and restart it on the new build.
+////
+//// The CLI starts the app with `pooka run` in a separate VM. Before it
+//// does, it listens on a private loopback port; the app connects to it
+//// with a one-time token as it starts (`watch`). The connection tells the
+//// CLI that the app is ready, and tells the app when the CLI has gone, so
+//// an interrupted `serve` never leaves a server behind.
+////
+//// Every 350 ms the CLI looks at the sources (`src`, `ffi`, `pooka.toml`,
+//// `pooka.lock` and the development configuration). After a change it
+//// checks the configuration, builds, and swaps the running app for the
+//// new build. A failed build keeps the previous app serving. What happened
+//// is written to a journal that the development tools show.
+////
+//// The app's side of this lives in `hotspur/managed`.
+
+module serve
+
+import crayons
+import curtain.{Folder}
+import hotspur/managed
+import hotspur/terminal
+import pooka/bit_array
+import pooka/cleanup
+import pooka/crypto
+import pooka/encoding
+import pooka/file
+import pooka/int
+import pooka/io
+import pooka/json.{JArray, JInt, JObject, JString}
+import pooka/list
+import pooka/otp
+import pooka/process
+import pooka/string
+import pooka/time
+import socklet
+
+// --- the CLI side -------------------------------------------------------------
+
+// What a server process tells the CLI: it has started (and which process
+// holds its lifetime connection), the app is ready, or the app has exited.
+class _Event {}
+
+class _Started(id: Int, monitor: Pid) is _Event
+
+class _Ready(id: Int) is _Event
+
+class _Exit(id: Int, result: Result(Int, String)) is _Event
+
+// The running server: its number and, once known, its lifetime monitor.
+class _Server(id: Int, monitor: Option(Pid))
+
+class _Serving(
+  pooka: String,
+  options: List(String),
+  valid: fn() -> Result(Nil, String),
+  events: otp.Subject(_Event)
+)
+
+/// Serve the app in the current directory until it exits, rebuilding and
+/// restarting on changes. `valid` checks the configuration before each
+/// rebuild. The result is the app's exit status.
+run(options: List(String), valid: fn() -> Result(Nil, String)) -> Result(
+  Int,
+  String
+) {
+  match process.find_executable("pooka") {
+    None -> Error("Could not find pooka on PATH")
+    Some(pooka) -> {
+      let serving = _Serving(pooka, options, valid, otp.new_subject())
+      let baseline = _snapshot()
+      let server = _start_server(serving, 1)
+      _wait_ready(serving, server, baseline, True)
+    }
+  }
+}
+
+// The first start has nothing to fall back to, so its failure ends serve.
+// A reloaded app that fails to start leaves serve watching with no server:
+// the next saved change builds and starts it again.
+_wait_ready(
+  serving: _Serving,
+  server: _Server,
+  baseline: curtain.Snapshot,
+  first: Bool
+) -> Result(
+  Int,
+  String
+) {
+  match otp.receive_forever(serving.events) {
+    _Started(id, monitor) if id == server.id -> _wait_ready(
+      serving,
+      _Server(id, Some(monitor)),
+      baseline,
+      first
+    )
+    _Ready(id) if id == server.id -> {
+      _journal("started", [], [])
+      _watch(serving, Some(server), _refresh_lock(baseline))
+    }
+    _Exit(id, result) if id == server.id -> match first {
+      True -> result
+      False -> {
+        _journal("start_failed", [], [])
+        io.println(
+          "Hotspur could not start the changed app. Fix it and save to try again."
+        )
+        _watch(serving, None, _refresh_lock(baseline))
+      }
+    }
+    _ -> _wait_ready(serving, server, baseline, first)
+  }
+}
+
+_watch(serving: _Serving, server: Option(_Server), baseline: curtain.Snapshot) -> Result(
+  Int,
+  String
+) {
+  match otp.receive(serving.events, 350) {
+    Some(_Started(id, monitor)) -> _watch(
+      serving,
+      _known(server, id, monitor),
+      baseline
+    )
+    Some(_Exit(id, result)) if _is(server, id) -> result
+    Some(_) -> _watch(serving, server, baseline)
+    None -> {
+      let current = _snapshot()
+      let changes = curtain.compare(baseline, current)
+      match curtain.is_empty(changes) {
+        True -> _watch(serving, server, baseline)
+        False -> {
+          let files = curtain.all(changes)
+          match #(serving.valid(), server) {
+            #(Ok(Nil), _) -> {
+              io.println("Hotspur rebuilding changed files")
+              _journal("building", files, [])
+              let options = process.StartOptions(None, [], True)
+              match process.start_with(serving.pooka, ["build"], options) {
+                Ok(build) -> _await_build(
+                  serving,
+                  server,
+                  build,
+                  current,
+                  files,
+                  [],
+                  ""
+                )
+                Error(_) -> {
+                  _journal(
+                    "build_failed",
+                    files,
+                    ["Could not start pooka build"]
+                  )
+                  _build_failed(serving, server, current)
+                }
+              }
+            }
+            #(Error(message), None) -> {
+              _journal("rejected", files, [message])
+              io.println("Hotspur could not use the change: " + message)
+              _watch(serving, server, current)
+            }
+            #(Error(message), Some(_)) -> {
+              _journal("rejected", files, [message])
+              io.println("Hotspur kept serving the previous build: " + message)
+              _watch(serving, server, current)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+_await_build(
+  serving: _Serving,
+  server: Option(_Server),
+  build: process.Child,
+  changed: curtain.Snapshot,
+  files: List(String),
+  output: List(String),
+  partial: String
+) -> Result(Int, String) {
+  match otp.receive(serving.events, 0) {
+    Some(_Exit(id, result)) if _is(server, id) -> {
+      let _ = build.kill()
+      build.close()
+      result
+    }
+    Some(_Started(id, monitor)) -> _await_build(
+      serving,
+      _known(server, id, monitor),
+      build,
+      changed,
+      files,
+      output,
+      partial
+    )
+    _ -> match build.next(100) {
+      process.Printed(data) -> {
+        let #(lines, rest) = _lines(partial, data)
+        list.each(lines, _relay)
+        let output = list.take(list.concat(list.reverse(lines), output), 200)
+        _await_build(serving, server, build, changed, files, output, rest)
+      }
+      process.Exited(0) -> {
+        _relay_rest(partial)
+        _journal("built", files, [])
+        let next_id = match server {
+          Some(found) -> found.id + 1
+          None -> 1
+        }
+        let _ = match server {
+          Some(found) -> _stop(serving, found)
+          None -> Nil
+        }
+        _wait_ready(serving, _start_server(serving, next_id), changed, False)
+      }
+      process.Exited(_) -> {
+        _relay_rest(partial)
+        _journal("build_failed", files, list.reverse(output))
+        _build_failed(serving, server, changed)
+      }
+      _ -> _await_build(serving, server, build, changed, files, output, partial)
+    }
+  }
+}
+
+_build_failed(
+  serving: _Serving,
+  server: Option(_Server),
+  changed: curtain.Snapshot
+) -> Result(
+  Int,
+  String
+) {
+  match server {
+    None -> io.println(
+      "Hotspur could not build the change. Fix it and save to try again."
+    )
+    Some(_) -> io.println("Hotspur kept serving the previous build")
+  }
+  _watch(serving, server, changed)
+}
+
+// Stop a server: closing its lifetime connection tells the app to stop.
+// Wait until its process reports the exit.
+_stop(serving: _Serving, server: _Server) -> Nil {
+  let monitor = match server.monitor {
+    Some(found) -> Some(found)
+    None -> _await_monitor(serving, server.id)
+  }
+  match monitor {
+    Some(found) -> otp.kill(found)
+    None -> Nil
+  }
+  _await_exit(serving, server.id)
+}
+
+_await_monitor(serving: _Serving, id: Int) -> Option(Pid) {
+  match otp.receive(serving.events, 5000) {
+    Some(_Started(found, monitor)) if found == id -> Some(monitor)
+    Some(_) -> _await_monitor(serving, id)
+    None -> None
+  }
+}
+
+_await_exit(serving: _Serving, id: Int) -> Nil {
+  match otp.receive_forever(serving.events) {
+    _Exit(found, _) if found == id -> Nil
+    _ -> _await_exit(serving, id)
+  }
+}
+
+_is(server: Option(_Server), id: Int) -> Bool {
+  match server {
+    Some(found) -> found.id == id
+    None -> False
+  }
+}
+
+_known(server: Option(_Server), id: Int, monitor: Pid) -> Option(_Server) {
+  match server {
+    Some(found) if found.id == id -> Some(_Server(id, Some(monitor)))
+    other -> other
+  }
+}
+
+// A server process: listen for the app's lifetime connection, run the app
+// with `pooka run`, relay its output, and report how it ended.
+_start_server(serving: _Serving, id: Int) -> _Server {
+  let events = serving.events
+  let _ = otp.spawn_link(fn() {
+    let result = match socklet.listen("127.0.0.1", 0) {
+      Error(_) -> Error("Could not start the server lifetime monitor")
+      Ok(listener) -> _launch(serving, id, listener)
+    }
+    otp.send(events, _Exit(id, result))
+  })
+  _Server(id, None)
+}
+
+_launch(serving: _Serving, id: Int, listener: socklet.Listener) -> Result(
+  Int,
+  String
+) {
+  let assert Ok(port) = socklet.listener_port(listener)
+  let token = encoding.to_hex(crypto.random_bytes(24))
+  let events = serving.events
+  let monitor = otp.spawn(fn() { _accept(listener, token, events, id) })
+  otp.send(events, _Started(id, monitor))
+  let colour = match terminal.colour() {
+    True -> "1"
+    False -> "0"
+  }
+  let options = process.StartOptions(
+    None,
+    [
+      #("HOTSPUR_SERVE_PORT", int.to_string(port)),
+      #("HOTSPUR_SERVE_TOKEN", token),
+      #("HOTSPUR_COLOUR", colour),
+    ],
+    True
+  )
+  cleanup.always(
+    fn() {
+      match process.start_with(
+        serving.pooka,
+        ["run", "--", ..serving.options],
+        options
+      ) {
+        Ok(child) -> _relay_until_exit(child, "")
+        Error(_) -> Error("Could not launch pooka run")
+      }
+    },
+    fn() {
+      otp.kill(monitor)
+      socklet.close_listener(listener)
+    }
+  )
+}
+
+_relay_until_exit(child: process.Child, partial: String) -> Result(Int, String) {
+  match child.next(1000) {
+    process.Printed(data) -> {
+      let #(lines, rest) = _lines(partial, data)
+      list.each(lines, _relay)
+      _relay_until_exit(child, rest)
+    }
+    process.Exited(status) -> {
+      _relay_rest(partial)
+      Ok(status)
+    }
+    _ -> _relay_until_exit(child, partial)
+  }
+}
+
+// Wait for the app to connect with the token, then hold the connection
+// until this process is stopped. Other connections are closed.
+_accept(
+  listener: socklet.Listener,
+  token: String,
+  events: otp.Subject(_Event),
+  id: Int
+) -> Nil {
+  match socklet.accept(listener, 60000) {
+    Error("timeout") -> _accept(listener, token, events, id)
+    Error(_) -> Nil
+    Ok(socket) -> match socklet.receive_exactly(
+      socket,
+      string.byte_size(token),
+      1000
+    ) {
+      Ok(sent) if sent == bit_array.from_string(token) -> {
+        socklet.close_listener(listener)
+        otp.send(events, _Ready(id))
+        _hold(socket)
+      }
+      _ -> {
+        socklet.close(socket)
+        _accept(listener, token, events, id)
+      }
+    }
+  }
+}
+
+_hold(socket: socklet.Socket) -> Nil {
+  match socklet.receive(socket, 3600000) {
+    Error("timeout") -> _hold(socket)
+    Ok(_) -> _hold(socket)
+    Error(_) -> Nil
+  }
+}
+
+// --- output -------------------------------------------------------------------
+
+// Whole lines from what arrived, and what is left of an unfinished one.
+_lines(partial: String, data: BitArray) -> #(List(String), String) {
+  let text = partial + match bit_array.to_string(data) {
+    Ok(found) -> found
+    Error(_) -> ""
+  }
+  match list.reverse(string.split(text, "\n")) {
+    [rest, ..complete] -> #(list.reverse(complete), rest)
+    [] -> #([], "")
+  }
+}
+
+// Show a line unless it is build progress. App output and compiler
+// diagnostics keep their terminal colours.
+_relay(line: String) -> Nil {
+  match progress(line) {
+    True -> Nil
+    False -> io.println(line)
+  }
+}
+
+_relay_rest(partial: String) -> Nil {
+  match partial {
+    "" -> Nil
+    text -> io.print(text)
+  }
+}
+
+/// Output without the build's progress lines.
+without_progress(output: String) -> String {
+  string.split(output, "\n")
+  |> list.filter(fn(line) { !progress(line) })
+  |> string.join("\n")
+}
+
+/// Is a line of Pooka output build progress, such as `  Compiling app`?
+progress(line: String) -> Bool {
+  let plain = crayons.strip(line)
+  let rest = string.trim_start(plain)
+  string.starts_with(plain, " ") && {
+    list.any(
+      [
+        "Compiling ",
+        "Compiled in ",
+        "Downloading ",
+        "Downloaded ",
+        "Resolved dependencies ",
+      ],
+      fn(prefix) { string.starts_with(rest, prefix) }
+    ) || _compiled_modules(rest) || _running(rest)
+  }
+}
+
+// `Compiled 81 modules in 2.89s`.
+_compiled_modules(text: String) -> Bool {
+  match string.split(text, " ") {
+    ["Compiled", count, "modules", "in", ..] -> match int.parse(count) {
+      Ok(_) -> True
+      Error(_) -> False
+    }
+    _ -> False
+  }
+}
+
+// `Running app.main` or `Running tests...`: a lowercase word after it.
+_running(text: String) -> Bool {
+  match string.starts_with(text, "Running ") {
+    True -> {
+      let first = string.slice(text, 8, 1)
+      first != "" && string.lowercase(first) == first && string.uppercase(first) != first
+    }
+    False -> False
+  }
+}
+
+// --- the journal --------------------------------------------------------------
+
+/// Where serve writes what it did, for the development tools: the last 50
+/// events, newest first, with the output of a failed build.
+journal_path() -> String {
+  "build/hotspur-watcher.json"
+}
+
+_journal(kind: String, files: List(String), output: List(String)) -> Nil {
+  let old = match file.read(journal_path()) {
+    Ok(text) -> match json.decode(text) {
+      Ok(JArray(events)) -> events
+      _ -> []
+    }
+    Error(_) -> []
+  }
+  let event = JObject([
+    #("kind", JString(kind)),
+    #("at", JInt(time.now().milliseconds)),
+    #("files", JArray(list.map(list.take(files, 20), JString))),
+    #("output", JArray(list.map(output, fn(line) {
+      JString(crayons.strip(line))
+    }))),
+  ])
+  let temporary = journal_path() + ".tmp"
+  let _ = file.create_directories("build")
+  match file.write(
+    temporary,
+    json.encode(JArray(list.take([event, ..old], 50)))
+  ) {
+    Ok(Nil) -> {
+      let _ = file.rename(temporary, journal_path())
+      Nil
+    }
+    Error(_) -> Nil
+  }
+}
+
+// --- what changed -------------------------------------------------------------
+
+_sources() -> List(Folder) {
+  [
+    Folder("src", True, [".pooka"]),
+    Folder("ffi", True, []),
+    Folder("pooka.toml", False, []),
+    Folder("pooka.lock", False, []),
+    Folder("config/development.toml", False, []),
+  ]
+}
+
+_snapshot() -> curtain.Snapshot {
+  curtain.scan(
+    _sources(),
+    curtain.Options(350, 0, curtain.Detection.Contents, [])
+  )
+}
+
+// A successful launch may rewrite the lockfile. Take its new contents into
+// the baseline, keeping the rest, so an edit made during a build still
+// triggers the next pass.
+_refresh_lock(baseline: curtain.Snapshot) -> curtain.Snapshot {
+  let lock = curtain.scan(
+    [Folder("pooka.lock", False, [])],
+    curtain.Options(350, 0, curtain.Detection.Contents, [])
+  )
+  let files = match lock.files.get("pooka.lock") {
+    Some(print) -> baseline.files.insert("pooka.lock", print)
+    None -> baseline.files.delete("pooka.lock")
+  }
+  curtain.Snapshot(files)
+}
+
+// --- the running app's routes --------------------------------------------
+
+/// The route table of the app `hotspur serve` is running, if it answers.
+live_routes(colour: Bool) -> Option(String) {
+  match file.read_bytes(managed.route_file()) {
+    Ok(<<port:16, token:bytes-size(32)>>) if port > 0 -> _fetch_routes(
+      port,
+      token,
+      colour
+    )
+    _ -> None
+  }
+}
+
+_fetch_routes(port: Int, token: BitArray, colour: Bool) -> Option(String) {
+  match socklet.connect("127.0.0.1", port, 150) {
+    Error(_) -> None
+    Ok(client) -> {
+      let mode = match colour {
+        True -> 1
+        False -> 0
+      }
+      let table = match socklet.send(client, <<token:bits, mode>>) {
+        Ok(Nil) -> match socklet.receive_exactly(client, 4, 150) {
+          Ok(<<size:32>>) if size <= 4194304 -> match socklet.receive_exactly(
+            client,
+            size,
+            150
+          ) {
+            Ok(bytes) -> match bit_array.to_string(bytes) {
+              Ok(text) -> Some(text)
+              Error(_) -> None
+            }
+            Error(_) -> None
+          }
+          _ -> None
+        }
+        Error(_) -> None
+      }
+      socklet.close(client)
+      table
+    }
+  }
+}

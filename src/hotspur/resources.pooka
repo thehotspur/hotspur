@@ -1,0 +1,751 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Scaffolded resources, driven by one list of fields.
+////
+//// `hotspur generate scaffold Book title:string pages:int` writes the
+//// fields once, in the model:
+////
+//// ```pooka
+//// module main
+////
+//// import hotspur/resources
+////
+//// main() {
+////   let books = resources.Resource("books", "/books", "Book", "src/shop/views/books", [
+////     resources.field("title", "string"),
+////     resources.field("pages", "int"),
+////     resources.field("summary", "text").optional(),
+////   ])
+////   assert books.table == "books"
+//// }
+//// ```
+////
+//// From that list a resource reads and writes its SQLite table, decodes
+//// forms and JSON bodies, gives its views their data, and describes its API
+//// in OpenAPI. Field types: `string`, `text` (several lines), `int`,
+//// `float`, `bool` and `date` (`YYYY-MM-DD`). A field is required unless it
+//// is made `optional()`; a `bool` is never required, as an unticked box
+//// sends nothing.
+
+module resources
+
+import hotspur as app
+import hotspur/crud
+import hotspur/form
+import plurally
+import hiccup
+import hotspur/schema
+import hotspur/view
+import pooka/float
+import pooka/http
+import pooka/int
+import pooka/json.{JArray, JBool, JFloat, JInt, JNull, JObject, JString, Json}
+import pooka/list
+import pooka/string
+import sqliter
+import sqliter/error
+import sqliter/row
+import sqliter/value
+
+/// What a field holds, and so how it is stored, entered and described.
+enum Kind {
+  Text,
+  LongText,
+  Integer,
+  Decimal,
+  Boolean,
+  Date
+}
+
+/// One field of a resource: its name, its kind, and whether it is required.
+class Field(name: String, kind: Kind, required: Bool) {
+  /// Allow the field to be empty: NULL in SQLite, `null` in JSON.
+  optional() -> Field {
+    Field(name, kind, False)
+  }
+}
+
+/// A field from its scaffold type: `string`, `text`, `int`, `float`, `bool`
+/// or `date`.
+///
+/// ```pooka
+/// module main
+///
+/// import hotspur/resources
+///
+/// main() {
+///   let books = resources.Resource("books", "/books", "Book", "src/shop/views/books", [
+///     resources.field("title", "string"),
+///     resources.field("pages", "int"),
+///     resources.field("summary", "text").optional(),
+///   ])
+///   assert books.table == "books"
+/// }
+/// ```
+field(name: String, declared: String) -> Field {
+  let kind = match declared {
+    "string" -> Kind.Text
+    "text" -> Kind.LongText
+    "int" -> Kind.Integer
+    "float" -> Kind.Decimal
+    "bool" -> Kind.Boolean
+    "date" -> Kind.Date
+    _ -> panic as "unknown field type: use string, text, int, float, bool or date"
+  }
+  Field(name, kind, kind != Kind.Boolean)
+}
+
+/// The scaffold types this module understands.
+types() -> List(String) {
+  ["string", "text", "int", "float", "bool", "date"]
+}
+
+/// One row: its id and a value for each field, as JSON values: strings for
+/// text and dates, numbers, booleans, and `null` for an empty optional field.
+class Record(id: Int, values: List(#(String, Json))) {
+  get(name: String) -> Json {
+    match list.key_find(values, name) {
+      Some(found) -> found
+      None -> JNull()
+    }
+  }
+
+  /// The record as the API sends it.
+  json() -> Json {
+    JObject([#("id", JInt(id)), ..values])
+  }
+}
+
+/// A model described for scaffolds, the admin panel and the API:
+/// its table, fields and contracts.
+class Resource(
+  table: String,
+  base: String,
+  label: String,
+  views: String,
+  fields: List(Field)
+) {
+  // --- SQLite ---------------------------------------------------------------
+
+  all(db: sqliter.Session) -> Result(List(Record), error.Error) {
+    let rows = sqliter.query(
+      db,
+      _select(table, fields) + " ORDER BY id",
+      value.none()
+    )?
+    list.try_map(rows, fn(found) { _decode(fields, found) })
+  }
+
+  find(db: sqliter.Session, id: Int) -> Result(Option(Record), error.Error) {
+    let rows = sqliter.query(
+      db,
+      _select(table, fields) + " WHERE id = ?",
+      value.Positional([value.Integer(id)])
+    )?
+    match rows {
+      [found, ..] -> {
+        let record = _decode(fields, found)?
+        Ok(Some(record))
+      }
+      [] -> Ok(None)
+    }
+  }
+
+  insert(db: sqliter.Session, values: List(#(String, Json))) -> Result(
+    Record,
+    error.Error
+  ) {
+    let columns = list.map(fields, fn(field) { _quoted(field.name) })
+    let marks = list.map(fields, fn(_) { "?" })
+    let found = sqliter.query_one(
+      db,
+      "INSERT INTO " + _quoted(table) + " (" + string.join(columns, ", ") + ") VALUES (" + string.join(
+        marks,
+        ", "
+      ) + ") RETURNING " + _columns(fields),
+      _parameters(fields, values, [])
+    )?
+    _decode(fields, found)
+  }
+
+  change(db: sqliter.Session, id: Int, values: List(#(String, Json))) -> Result(
+    Nil,
+    error.Error
+  ) {
+    let assignments = list.map(fields, fn(field) {
+      _quoted(field.name) + " = ?"
+    })
+    let _ = sqliter.execute(
+      db,
+      "UPDATE " + _quoted(table) + " SET " + string.join(assignments, ", ") + " WHERE id = ?",
+      _parameters(fields, values, [value.Integer(id)])
+    )?
+    Ok(Nil)
+  }
+
+  delete(db: sqliter.Session, id: Int) -> Result(Nil, error.Error) {
+    let _ = sqliter.execute(
+      db,
+      "DELETE FROM " + _quoted(table) + " WHERE id = ?",
+      value.Positional([value.Integer(id)])
+    )?
+    Ok(Nil)
+  }
+
+  // --- Input ----------------------------------------------------------------
+
+  /// Decode a submitted form, or list each field's problem by name.
+  from_form(input: form.Fields) -> Result(
+    List(#(String, Json)),
+    List(#(String, String))
+  ) {
+    let decoded = list.map(fields, fn(field) {
+      #(field.name, _from_text(field, input.get(field.name)))
+    })
+    match list.filter_map(decoded, fn(entry) {
+      match entry.1 {
+        Error(message) -> Some(#(entry.0, message))
+        Ok(_) -> None
+      }
+    }) {
+      [] -> Ok(list.filter_map(decoded, fn(entry) {
+        match entry.1 {
+          Ok(found) -> Some(#(entry.0, found))
+          Error(_) -> None
+        }
+      }))
+      errors -> Error(errors)
+    }
+  }
+
+  /// The values of a JSON body that `input_schema` accepted. Fields the body
+  /// leaves out keep their `current` values, or are empty.
+  from_json(body: Json, current: List(#(String, Json))) -> List(#(String, Json)) {
+    list.map(fields, fn(field) {
+      let given = match json.get(body, field.name) {
+        Some(found) -> _normal(field.kind, found)
+        None -> match list.key_find(current, field.name) {
+          Some(kept) -> kept
+          None -> _empty(field)
+        }
+      }
+      #(field.name, given)
+    })
+  }
+
+  // --- Schemas --------------------------------------------------------------
+
+  /// A record as the API sends it.
+  record_schema() -> Json {
+    _object(
+      [#("id", JObject([#("type", JString("integer"))])), ..list.map(
+        fields,
+        fn(field) { #(field.name, _property(field)) }
+      )],
+      ["id", ..list.map(fields, fn(field) { field.name })],
+      False
+    )
+  }
+
+  /// A body the API accepts. `partial` bodies, for PATCH, may leave out any
+  /// field.
+  input_schema(partial: Bool) -> Json {
+    let required = match partial {
+      True -> []
+      False -> list.filter_map(fields, fn(field) {
+        match field.required {
+          True -> Some(field.name)
+          False -> None
+        }
+      })
+    }
+    _object(
+      list.map(fields, fn(field) { #(field.name, _property(field)) }),
+      required,
+      True
+    )
+  }
+
+  /// The OpenAPI contract of a scaffolded API action.
+  contract(action: String) -> app.Contract {
+    let plural = plurally.label(table)
+    match action {
+      "index" -> app.Contract(
+        "List " + string.lowercase(plural),
+        JObject([#("type", JString("array")), #("items", record_schema())]),
+        None
+      )
+      "create" -> app.Contract(
+        "Create " + _article(label),
+        record_schema(),
+        Some(input_schema(False))
+      ).responding(201)
+      "show" -> app.Contract("Show " + _article(label), record_schema(), None)
+      "update" -> app.Contract(
+        "Change " + _article(label),
+        record_schema(),
+        Some(input_schema(True))
+      )
+      "remove" -> app.Contract("Delete " + _article(label), JObject([]), None).responding(
+        204
+      )
+      _ -> app.Contract(label + " " + action, JObject([]), None)
+    }
+  }
+
+  // --- HTML actions ---------------------------------------------------------
+
+  index(_request: http.Request) -> http.Response {
+    crud.database(fn(db) {
+      let records = all(db)?
+      Ok(crud.render(views, "index", 200, [
+        #("heading", JString(plurally.label(table))),
+        #("label", JString(label)),
+        #("new_path", JString(base + "/new")),
+        #("records", JArray(list.map(records, fn(record: Record) {
+          JObject([
+            #("id", JInt(record.id)),
+            #("href", JString(base + "/" + int.to_string(record.id))),
+            #("display", _display(fields, record.values))
+          ])
+        })))
+      ]))
+    })
+  }
+
+  new_form(request: http.Request) -> http.Response {
+    _page(request, views, 200, "New " + label, base, _texts(fields, []), [])
+  }
+
+  create(request: http.Request) -> http.Response {
+    form.submit(request, fn(input) {
+      match from_form(input) {
+        Ok(values) -> crud.database(fn(db) {
+          let _ = insert(db, values)?
+          Ok(http.redirect(base))
+        })
+        Error(errors) -> _page(
+          request,
+          views,
+          422,
+          "New " + label,
+          base,
+          _submitted(fields, input),
+          errors
+        )
+      }
+    })
+  }
+
+  show(request: http.Request) -> http.Response {
+    _member(_self(), request, fn(_db, record) {
+      let location = base + "/" + int.to_string(record.id)
+      let token = form.token(request)
+      let page = crud.render(views, "show", 200, [
+        #("heading", JString(_heading(label, fields, record))),
+        #("display", _display(fields, record.values)),
+        #("edit_path", JString(location + "/edit")),
+        #("delete_path", JString(location + "/delete")),
+        #("back_path", JString(base)),
+        #("csrf", JString(token))
+      ])
+      Ok(form.protect(request, page, token))
+    })
+  }
+
+  edit(request: http.Request) -> http.Response {
+    _member(_self(), request, fn(_db, record) {
+      Ok(_page(
+        request,
+        views,
+        200,
+        "Edit " + label,
+        base + "/" + int.to_string(record.id),
+        _texts(fields, record.values),
+        []
+      ))
+    })
+  }
+
+  save(request: http.Request) -> http.Response {
+    form.submit(request, fn(input) {
+      _member(_self(), request, fn(db, record) {
+        let location = base + "/" + int.to_string(record.id)
+        match from_form(input) {
+          Ok(values) -> {
+            change(db, record.id, values)?
+            Ok(http.redirect(location))
+          }
+          Error(errors) -> Ok(_page(
+            request,
+            views,
+            422,
+            "Edit " + label,
+            location,
+            _submitted(fields, input),
+            errors
+          ))
+        }
+      })
+    })
+  }
+
+  remove(request: http.Request) -> http.Response {
+    form.submit(request, fn(_) {
+      _member(_self(), request, fn(db, record) {
+        delete(db, record.id)?
+        Ok(http.redirect(base))
+      })
+    })
+  }
+
+  /// The JSON API over the same table and fields.
+  api() -> Api {
+    Api(_self())
+  }
+
+  _self() -> Resource {
+    Resource(table, base, label, views, fields)
+  }
+}
+
+/// JSON actions for a resource, answering errors as problem details.
+class Api(resource: Resource) {
+  index(_request: http.Request) -> http.Response {
+    crud.database(fn(db) {
+      let records = resource.all(db)?
+      Ok(_json(200, JArray(list.map(records, fn(record: Record) {
+        record.json()
+      }))))
+    })
+  }
+
+  create(request: http.Request) -> http.Response {
+    match schema.body(request, resource.input_schema(False)) {
+      Error(refused) -> refused
+      Ok(body) -> crud.database(fn(db) {
+        let record = resource.insert(db, resource.from_json(body, []))?
+        Ok(_json(201, record.json()).with_header(
+          "location",
+          resource.base + "/" + int.to_string(record.id)
+        ))
+      })
+    }
+  }
+
+  show(_request: http.Request, params: app.Params) -> http.Response {
+    _api_member(resource, params, fn(_db, record) {
+      Ok(_json(200, record.json()))
+    })
+  }
+
+  update(request: http.Request, params: app.Params) -> http.Response {
+    match schema.body(request, resource.input_schema(True)) {
+      Error(refused) -> refused
+      Ok(body) -> _api_member(resource, params, fn(db, record) {
+        let values = resource.from_json(body, record.values)
+        resource.change(db, record.id, values)?
+        Ok(_json(200, Record(record.id, values).json()))
+      })
+    }
+  }
+
+  remove(_request: http.Request, params: app.Params) -> http.Response {
+    _api_member(resource, params, fn(db, record) {
+      resource.delete(db, record.id)?
+      Ok(http.Response(204, [], <<>>))
+    })
+  }
+}
+
+// --- SQL --------------------------------------------------------------------
+
+_quoted(name: String) -> String {
+  "\"" + string.replace(name, "\"", "\"\"") + "\""
+}
+
+_columns(fields: List(Field)) -> String {
+  string.join(
+    ["id", ..list.map(fields, fn(field) { _quoted(field.name) })],
+    ", "
+  )
+}
+
+_select(table: String, fields: List(Field)) -> String {
+  "SELECT " + _columns(fields) + " FROM " + _quoted(table)
+}
+
+_parameters(
+  fields: List(Field),
+  values: List(#(String, Json)),
+  after: List(value.Value)
+) -> value.Parameters {
+  let bound = list.map(fields, fn(field) {
+    match list.key_find(values, field.name) {
+      Some(found) -> _to_sql(found)
+      None -> _to_sql(_empty(field))
+    }
+  })
+  value.Positional(list.concat(bound, after))
+}
+
+_to_sql(found: Json) -> value.Value {
+  match found {
+    JString(text) -> value.Text(text)
+    JInt(number) -> value.Integer(number)
+    JFloat(number) -> value.Real(number)
+    JBool(True) -> value.Integer(1)
+    JBool(False) -> value.Integer(0)
+    _ -> value.Null()
+  }
+}
+
+_decode(fields: List(Field), found: row.Row) -> Result(Record, error.Error) {
+  let id = row.integer(found, 0)?
+  let values = list.try_map(
+    list.index_map(fields, fn(field, index) { #(field, index + 1) }),
+    fn(entry: #(Field, Int)) {
+      let raw = row.at(found, entry.1)?
+      Ok(#(entry.0.name, _from_sql(entry.0.kind, raw)))
+    }
+  )?
+  Ok(Record(id, values))
+}
+
+_from_sql(kind: Kind, raw: value.Value) -> Json {
+  match raw {
+    value.Integer(number) -> match kind {
+      Kind.Boolean -> JBool(number != 0)
+      Kind.Decimal -> _float(number)
+      _ -> JInt(number)
+    }
+    value.Real(number) -> JFloat(number)
+    value.Text(text) -> JString(text)
+    _ -> JNull()
+  }
+}
+
+_float(number: Int) -> Json {
+  match int.to_float(number) {
+    Ok(converted) -> JFloat(converted)
+    Error(_) -> JInt(number)
+  }
+}
+
+// --- Values -----------------------------------------------------------------
+
+_empty(field: Field) -> Json {
+  match field.kind {
+    Kind.Boolean -> JBool(False)
+    _ -> JNull()
+  }
+}
+
+// JSON numbers for a float field may arrive without a fraction.
+_normal(kind: Kind, found: Json) -> Json {
+  match #(kind, found) {
+    #(Kind.Decimal, JInt(number)) -> _float(number)
+    _ -> found
+  }
+}
+
+_from_text(field: Field, raw: String) -> Result(Json, String) {
+  let text = string.trim(raw)
+  match #(field.kind, text) {
+    #(Kind.Boolean, _) -> Ok(
+      JBool(text == "true" || text == "on" || text == "1")
+    )
+    #(_, "") -> match field.required {
+      True -> Error("can't be blank")
+      False -> Ok(JNull())
+    }
+    #(Kind.Text, _) -> Ok(JString(text))
+    #(Kind.LongText, _) -> Ok(JString(raw))
+    #(Kind.Integer, _) -> match int.parse(text) {
+      Ok(number) -> Ok(JInt(number))
+      Error(_) -> Error("must be a whole number")
+    }
+    #(Kind.Decimal, _) -> match float.parse(text) {
+      Ok(number) -> Ok(JFloat(number))
+      Error(_) -> match int.parse(text) {
+        Ok(number) -> Ok(_float(number))
+        Error(_) -> Error("must be a number")
+      }
+    }
+    #(Kind.Date, _) -> match schema.is_date(text) {
+      True -> Ok(JString(text))
+      False -> Error("must be a date such as 2026-01-31")
+    }
+  }
+}
+
+// What a page shows: "" for an empty value, Yes or No for a box.
+_display(fields: List(Field), values: List(#(String, Json))) -> Json {
+  JObject(list.map(fields, fn(field) {
+    let shown = match list.key_find(values, field.name) {
+      Some(JString(text)) -> text
+      Some(JInt(number)) -> int.to_string(number)
+      Some(JFloat(number)) -> float.to_string(number)
+      Some(JBool(True)) -> "Yes"
+      Some(JBool(False)) -> "No"
+      _ -> ""
+    }
+    #(field.name, JString(shown))
+  }))
+}
+
+// What a form's inputs hold: text, or "true" for a ticked box.
+_texts(fields: List(Field), values: List(#(String, Json))) -> List(
+  #(String, String)
+) {
+  list.map(fields, fn(field) {
+    let shown = match list.key_find(values, field.name) {
+      Some(JString(text)) -> text
+      Some(JInt(number)) -> int.to_string(number)
+      Some(JFloat(number)) -> float.to_string(number)
+      Some(JBool(True)) -> "true"
+      _ -> ""
+    }
+    #(field.name, shown)
+  })
+}
+
+_submitted(fields: List(Field), input: form.Fields) -> List(#(String, String)) {
+  list.map(fields, fn(field) { #(field.name, input.get(field.name)) })
+}
+
+// A record is called by its first text field, or by its label and id.
+_heading(label: String, fields: List(Field), record: Record) -> String {
+  match list.find(fields, fn(field) { field.kind == Kind.Text }) {
+    Some(field) -> match record.get(field.name) {
+      JString(text) if text != "" -> text
+      _ -> label + " " + int.to_string(record.id)
+    }
+    None -> label + " " + int.to_string(record.id)
+  }
+}
+
+_article(label: String) -> String {
+  let lower = string.lowercase(label)
+  match list.any(["a", "e", "i", "o", "u"], fn(vowel) {
+    string.starts_with(lower, vowel)
+  }) {
+    True -> "an " + lower
+    False -> "a " + lower
+  }
+}
+
+// --- Schemas ----------------------------------------------------------------
+
+_property(field: Field) -> Json {
+  let kind = match field.kind {
+    Kind.Integer -> "integer"
+    Kind.Decimal -> "number"
+    Kind.Boolean -> "boolean"
+    _ -> "string"
+  }
+  let type_entry = match field.required || field.kind == Kind.Boolean {
+    True -> JString(kind)
+    False -> JArray([JString(kind), JString("null")])
+  }
+  let extras = match #(field.kind, field.required) {
+    #(Kind.Date, _) -> [#("format", JString("date"))]
+    #(Kind.Text, True) | #(Kind.LongText, True) -> [#("minLength", JInt(1))]
+    _ -> []
+  }
+  JObject([#("type", type_entry), ..extras])
+}
+
+_object(
+  properties: List(#(String, Json)),
+  required: List(String),
+  closed: Bool
+) -> Json {
+  let entries = [
+    #("type", JString("object")),
+    #("required", JArray(list.map(required, JString))),
+    #("properties", JObject(properties))
+  ]
+  JObject(match closed {
+    True -> list.append(entries, #("additionalProperties", JBool(False)))
+    False -> entries
+  })
+}
+
+// --- Responses --------------------------------------------------------------
+
+_page(
+  request: http.Request,
+  views: String,
+  status: Int,
+  heading: String,
+  target: String,
+  texts: List(#(String, String)),
+  errors: List(#(String, String))
+) -> http.Response {
+  let token = form.token(request)
+  let message = match errors {
+    [] -> ""
+    _ -> "Check the fields below."
+  }
+  let #(values, errors) = form.view_data(form.Fields(texts), errors)
+  let page = crud.render(views, "form", status, [
+    #("heading", JString(heading)),
+    #("target", JString(target)),
+    #("values", values),
+    #("errors", errors),
+    #("message", JString(message)),
+    #("csrf", JString(token))
+  ])
+  form.protect(request, page, token)
+}
+
+// The id is the path segment after the resource's base.
+_member(
+  resource: Resource,
+  request: http.Request,
+  action: fn(sqliter.Connection, Record) -> Result(http.Response, error.Error)
+) -> http.Response {
+  let depth = list.length(
+    list.filter(string.split(resource.base, "/"), fn(part) { part != "" })
+  )
+  match list.drop(request.segments(), depth) {
+    [id, ..] -> match int.parse(id) {
+      Ok(id) -> crud.database(fn(db) {
+        match resource.find(db, id)? {
+          Some(record) -> action(db, record)
+          None -> Ok(view.notfound())
+        }
+      })
+      Error(_) -> view.notfound()
+    }
+    [] -> view.notfound()
+  }
+}
+
+_api_member(
+  resource: Resource,
+  params: app.Params,
+  action: fn(sqliter.Connection, Record) -> Result(http.Response, error.Error)
+) -> http.Response {
+  let missing = hiccup.respond(
+    404,
+    "No " + string.lowercase(resource.label) + " has that id."
+  )
+  match params.get("id") {
+    Some(input) -> match int.parse(input) {
+      Ok(id) -> crud.database(fn(db) {
+        match resource.find(db, id)? {
+          Some(record) -> action(db, record)
+          None -> Ok(missing)
+        }
+      })
+      Error(_) -> missing
+    }
+    None -> missing
+  }
+}
+
+_json(status: Int, body: Json) -> http.Response {
+  http.json(status, json.encode(body))
+}

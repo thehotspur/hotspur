@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module shutdown_test
+
+import hotspur as app
+import pooka/http
+import pooka/httpc
+import pooka/int
+import pooka/otp
+import whiplash
+
+test "stopping the server during a request releases the port" {
+  let started: otp.Subject(Nil) = otp.new_subject()
+  let routes = [
+    app.get("/slow", fn(_request) {
+      otp.send(started, Nil)
+      otp.sleep(5000)
+      http.text(200, "late")
+    }),
+  ]
+  let assert Ok(server) = app.start(
+    whiplash.options(0),
+    routes,
+    app.Environment.Test
+  )
+  let port = server.port
+  let answered: otp.Subject(Result(Int, Nil)) = otp.new_subject()
+  otp.spawn(fn() {
+    let outcome = match httpc.get(
+      "http://127.0.0.1:" + int.to_string(port) + "/slow"
+    ) {
+      Ok(response) -> Ok(response.status)
+      Error(_) -> Error(Nil)
+    }
+    otp.send(answered, outcome)
+  })
+  let assert Some(Nil) = otp.receive(started, 2000)
+  whiplash.stop(server)
+  // The client hears that the request ended, rather than waiting out the
+  // handler.
+  let assert Some(_) = otp.receive(answered, 3000)
+  // The port is free again.
+  let assert Ok(again) = app.start(
+    whiplash.options(port),
+    routes,
+    app.Environment.Test
+  )
+  whiplash.stop(again)
+}

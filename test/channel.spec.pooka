@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module channel_test
+
+import hotspur as app
+import hotspur/channel
+import megaphone
+import pooka/http
+import pooka/httpc
+import pooka/int
+import pooka/list
+import pooka/otp
+import whiplash
+
+test "a published message reaches every subscriber, and only them" {
+  let got: otp.Subject(List(String)) = otp.new_subject()
+  let listen = fn(topic: String) {
+    otp.spawn(fn() {
+      channel.subscribe(topic)
+      channel.subscribe(topic)
+      otp.send(got, ["ready"])
+      let received = match channel.next(2000) {
+        Some(message) -> [message.topic, message.event, message.data]
+        None -> ["nothing"]
+      }
+      otp.send(got, received)
+    })
+  }
+  let _ = listen("birds")
+  let _ = listen("birds")
+  let _ = listen("fish")
+  list.each([1, 2, 3], fn(_) {
+    let assert Some(["ready"]) = otp.receive(got, 2000)
+    Nil
+  })
+  assert channel.subscribers("birds") == 2
+  assert channel.publish("birds", "arrived", "owl") == 2
+  assert otp.receive(got, 2000) == Some(["birds", "arrived", "owl"])
+  assert otp.receive(got, 2000) == Some(["birds", "arrived", "owl"])
+  assert channel.publish("fish", "swam", "eel") == 1
+  assert otp.receive(got, 2000) == Some(["fish", "swam", "eel"])
+  // Exited subscribers leave their topics on their own.
+  otp.sleep(50)
+  assert channel.subscribers("birds") == 0
+}
+
+test "a subscriber that falls far behind is closed" {
+  let ready: otp.Subject(Nil) = otp.new_subject()
+  let slow = otp.spawn(fn() {
+    channel.subscribe("flood")
+    otp.send(ready, Nil)
+    otp.sleep(10000)
+  })
+  let assert Some(Nil) = otp.receive(ready, 2000)
+  list.each(list.range(0, 1001), fn(_) {
+    let _ = channel.publish("flood", "drop", "x")
+    Nil
+  })
+  otp.sleep(50)
+  assert !otp.is_alive(slow)
+  assert channel.publish("flood", "drop", "x") == 0
+}
+
+test "messages encode as JSON for sockets" {
+  assert megaphone.to_json(megaphone.Message("t", "e", "say \"hi\"")) ==
+  "{\"topic\":\"t\",\"event\":\"e\",\"data\":\"say \\\"hi\\\"\"}"
+}
+
+test "pages from another site are refused before anything subscribes" {
+  let request = http.default_request().with_path("/live").with_header(
+    "host",
+    "localhost"
+  )
+  assert channel.same_site(request)
+  assert !channel.same_site(
+    request.with_header("origin", "https://elsewhere.example")
+  )
+  assert !channel.same_site(request.with_header("sec-fetch-site", "cross-site"))
+  let routes = [
+    channel.socket(
+      "/live",
+      megaphone.Socket(fn(_) { Ok(["birds"]) }, fn(_, text) { [text] })
+    ),
+    channel.events("/events", fn(_) { Ok(["birds"]) }),
+    channel.socket(
+      "/private",
+      megaphone.Socket(
+        fn(_) { Error(http.text(401, "Sign in first")) },
+        fn(_, _) { [] }
+      )
+    )
+  ]
+  let get = fn(path: String, origin: Option(String)) {
+    let request = http.default_request().with_path(path)
+    let request = match origin {
+      Some(found) -> request.with_header("origin", found)
+      None -> request
+    }
+    app.dispatch(routes, app.Environment.Test, request)
+  }
+  assert get("/live", Some("https://elsewhere.example")).status == 403
+  assert get("/live", None).status == 426
+  assert get("/private", None).status == 401
+  assert get("/events", None).status == 406
+  let assert [socket, stream, ..] = routes
+  assert socket.websocket() != None
+  assert stream.event_stream() != None
+}
+
+test "browser metadata must identify the same origin before joining" {
+  let request = http.default_request()
+  let origin = "http://localhost"
+  assert channel.same_site(request.with_header("origin", origin))
+  assert channel.same_site(request.with_header("sec-fetch-site", "same-origin"))
+  assert !channel.same_site(request.with_header("origin", "null"))
+  assert !channel.same_site(request.with_header("sec-fetch-site", "same-site"))
+  let ambiguous = http.Request(
+    request.method,
+    request.scheme,
+    request.host,
+    request.port,
+    request.path,
+    request.query,
+    [#("origin", origin), #("Origin", origin)],
+    request.body
+  )
+  assert !channel.same_site(ambiguous)
+}
+
+test "a rejected event stream keeps authentication headers and is not cacheable" {
+  let routes = [
+    channel.events("/private", fn(_) {
+      Error(
+        http.text(401, "Sign in first").with_header(
+          "www-authenticate",
+          "Bearer"
+        )
+      )
+    })
+  ]
+  let assert Ok(server) = app.start_application(
+    whiplash.options(0),
+    app.Application(routes, [], [], app.Environment.Test, False)
+  )
+  let url = "http://127.0.0.1:" + int.to_string(server.port) + "/private"
+  let refusal = httpc.get(url)
+  let assert Ok(request) = http.get(url)
+  let foreign = httpc.send(request.with_header("sec-fetch-site", "same-site"))
+  whiplash.stop(server)
+  let assert Ok(foreign) = foreign
+  assert foreign.status == 403
+  assert foreign.header("www-authenticate") == None
+  let assert Ok(refusal) = refusal
+  assert refusal.status == 401
+  assert refusal.header("www-authenticate") == Some("Bearer")
+  assert refusal.header("cache-control") == Some("no-store")
+  assert refusal.text() == Ok("Sign in first")
+}

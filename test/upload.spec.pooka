@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module upload_test
+
+import envolve
+import hotspur
+import hotspur/config.{Uploads}
+import hotspur/upload
+import pooka/bit_array
+import pooka/file
+import pooka/http
+import pooka/httpc
+import pooka/int
+import pooka/list
+import pooka/otp
+import pooka/string
+import tome
+import whiplash
+import whiplash/body
+
+_settings(directory: String) -> Uploads {
+  Uploads(directory, 1048576, 2, 6, 4, 0)
+}
+
+_receiver(settings: Uploads) -> upload.Receiver {
+  let _ = file.remove_directory(settings.directory)
+  let assert Ok(receiver) = upload.receiver(settings, True, 2000, 60000)
+  receiver
+}
+
+// A reader that hands out `body` in pieces of `size` bytes.
+_reader(bytes: BitArray, size: Int) -> body.Reader {
+  let queue: otp.Subject(BitArray) = otp.new_subject()
+  _queue(queue, bytes, size)
+  body.Reader(fn(timeout) {
+    match otp.receive(queue, timeout) {
+      Some(<<>>) -> Ok(None)
+      Some(piece) -> Ok(Some(piece))
+      None -> Error("timeout")
+    }
+  })
+}
+
+_queue(queue: otp.Subject(BitArray), rest: BitArray, size: Int) -> Nil {
+  let length = bit_array.byte_size(rest)
+  match length {
+    0 -> otp.send(queue, <<>>)
+    _ -> {
+      let take = int.min(size, length)
+      let assert Ok(piece) = bit_array.slice(rest, 0, take)
+      let assert Ok(remaining) = bit_array.slice(rest, take, length - take)
+      otp.send(queue, piece)
+      _queue(queue, remaining, size)
+    }
+  }
+}
+
+_multipart(parts: List(String)) -> String {
+  string.join(list.map(parts, fn(part) { "--XyZ\r\n" + part + "\r\n" }), "") + "--XyZ--\r\n"
+}
+
+_field(name: String, value: String) -> String {
+  "Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" + value
+}
+
+_file(name: String, filename: String, content: String) -> String {
+  "Content-Disposition: form-data; name=\"" + name + "\"; filename=\"" + filename + "\"\r\nContent-Type: text/plain\r\n\r\n" + content
+}
+
+_request(body: String) -> http.Request {
+  http.default_request().with_method(http.Post()).with_path("/up").with_header(
+    "content-type",
+    "multipart/form-data; boundary=XyZ"
+  ).with_body(<<>>)
+  |> fn(request: http.Request) {
+    request.with_header(
+      "content-length",
+      int.to_string(string.byte_size(body))
+    )
+  }
+}
+
+_send(
+  receiver: upload.Receiver,
+  body: String,
+  size: Int,
+  handle: fn(http.Request) -> http.Response
+) -> http.Response {
+  receiver.handler(4096, handle)(
+    _request(body),
+    _reader(bit_array.from_string(body), size)
+  )
+}
+
+_entries(directory: String) -> List(String) {
+  match file.list_directory(directory) {
+    Ok(names) -> names
+    Error(_) -> []
+  }
+}
+
+_describe(request: http.Request) -> String {
+  let fields = match request.text() {
+    Ok(text) -> text
+    Error(_) -> "?"
+  }
+  let files = list.map(upload.files(request), fn(found) {
+    let content = match file.read(found.path) {
+      Ok(text) -> text
+      Error(_) -> "missing"
+    }
+    found.field + "=" + found.filename + ":" + found.content_type + ":" + int.to_string(
+      found.size
+    ) + ":" + content
+  })
+  fields + "|" + string.join(files, "|")
+}
+
+test "fields and files arrive whole, whatever size the pieces are" {
+  let receiver = _receiver(_settings("/tmp/hotspur-upload-test/pieces"))
+  let body = _multipart(
+    [
+      _field("title", "Moby; \"Dick\""),
+      _file("cover", "C:\\Users\\me\\whale.txt", "Call me\r\n--Ishmael."),
+      _file("back", "back.txt", ""),
+      _file("empty", "", ""),
+      _field("note", "ü")
+    ]
+  )
+  let expected = "title=Moby%3B+%22Dick%22&note=%C3%BC|cover=whale.txt:text/plain:19:Call me\r\n--Ishmael.|back=back.txt:text/plain:0:"
+  list.each([1, 2, 3, 5, 7, 16, 64, 4096], fn(size) {
+    let response = _send(receiver, body, size, fn(request) {
+      http.text(200, _describe(request))
+    })
+    assert response.text() == Ok(expected)
+  })
+  assert _entries("/tmp/hotspur-upload-test/pieces") == []
+}
+
+test "a kept file moves out; everything else is removed after the action" {
+  let receiver = _receiver(_settings("/tmp/hotspur-upload-test/keep"))
+  let _ = file.delete("/tmp/hotspur-upload-test/kept/cover.txt")
+  let body = _multipart(
+    [_file("cover", "a.txt", "kept"), _file("other", "b.txt", "dropped")]
+  )
+  let response = _send(receiver, body, 10, fn(request) {
+    let assert Some(cover) = upload.file(request, "cover")
+    let assert Ok(Nil) = upload.keep(
+      cover,
+      "/tmp/hotspur-upload-test/kept/cover.txt"
+    )
+    let again = upload.keep(cover, "/tmp/hotspur-upload-test/kept/cover.txt")
+    assert again != Ok(Nil)
+    http.text(200, "ok")
+  })
+  assert response.status == 200
+  assert file.read("/tmp/hotspur-upload-test/kept/cover.txt") == Ok("kept")
+  assert _entries("/tmp/hotspur-upload-test/keep") == []
+  // Never replace a file that is already there.
+  let response = _send(receiver, body, 10, fn(request) {
+    let assert Some(cover) = upload.file(request, "cover")
+    http.text(
+      200,
+      match upload.keep(cover, "/tmp/hotspur-upload-test/kept/cover.txt") {
+        Ok(Nil) -> "replaced"
+        Error(message) -> message
+      }
+    )
+  })
+  assert response.text() == Ok("the destination already exists")
+}
+
+test "limits refuse an upload and leave nothing behind" {
+  let directory = "/tmp/hotspur-upload-test/limits"
+  let receiver = _receiver(_settings(directory))
+  let unreachable = fn(_) { http.text(200, "should not run") }
+  let three_files = _multipart(
+    [_file("a", "a", "1"), _file("b", "b", "2"), _file("c", "c", "3")]
+  )
+  assert _send(receiver, three_files, 3, unreachable).status == 413
+  let many = _multipart(list.map(list.range(1, 8), fn(n) {
+    _field("f" + int.to_string(n), "x")
+  }))
+  assert _send(receiver, many, 3, unreachable).status == 413
+  let big = _multipart([_file("a", "a", string.repeat("x", 5000))])
+  assert receiver.handler(4096, unreachable)(
+    _request(big).with_header("content-length", "10"),
+    _reader(bit_array.from_string(big), 100)
+  ).status == 413
+  assert _send(receiver, big, 100, unreachable).status == 413
+  let fields = _multipart([_field("a", string.repeat("x", 70000))])
+  assert receiver.handler(1048576, unreachable)(
+    _request(fields),
+    _reader(bit_array.from_string(fields), 4096)
+  ).status == 413
+  assert _send(receiver, "--XyZ\r\nbroken", 4, unreachable).status == 400
+  assert _send(receiver, "no boundary at all", 4, unreachable).status == 400
+  assert _send(
+    receiver,
+    _multipart(["Content-Type: text/plain\r\n\r\nx"]),
+    4,
+    unreachable
+  ).status == 400
+  assert _entries(directory) == []
+}
+
+test "only multipart from the same site is read" {
+  let receiver = _receiver(_settings("/tmp/hotspur-upload-test/kinds"))
+  let unreachable = fn(_) { http.text(200, "should not run") }
+  let body = _multipart([_field("a", "b")])
+  let handler = receiver.handler(4096, unreachable)
+  let json = _request(body).with_header("content-type", "application/json")
+  assert handler(json, _reader(<<>>, 1)).status == 415
+  let foreign = _request(body).with_header(
+    "origin",
+    "https://elsewhere.example"
+  )
+  assert handler(foreign, _reader(<<>>, 1)).status == 403
+  let cross = _request(body).with_header("sec-fetch-site", "cross-site")
+  let refused = handler(
+    cross.with_header("accept", "application/json"),
+    _reader(<<>>, 1)
+  )
+  assert refused.status == 403
+  assert refused.header("content-type") == Some("application/problem+json")
+}
+
+test "a full disk budget answers 507" {
+  let directory = "/tmp/hotspur-upload-test/disk"
+  let receiver = _receiver(Uploads(directory, 1048576, 2, 6, 4, 10))
+  let body = _multipart([_file("a", "a", string.repeat("x", 11))])
+  assert _send(receiver, body, 4, fn(_) { http.text(200, "no") }).status == 507
+  // The bytes of a finished upload are given back.
+  let small = _multipart([_file("a", "a", "123456")])
+  assert _send(receiver, small, 4, fn(_) { http.text(200, "ok") }).status == 200
+  assert _send(receiver, small, 4, fn(_) { http.text(200, "ok") }).status == 200
+  assert _entries(directory) == []
+}
+
+test "files are removed when the handler crashes or is killed" {
+  let directory = "/tmp/hotspur-upload-test/crash"
+  let receiver = _receiver(_settings(directory))
+  let body = _multipart([_file("a", "a", "data")])
+  let started: otp.Subject(String) = otp.new_subject()
+  let worker = otp.spawn(fn() {
+    let _ = _send(receiver, body, 2, fn(request) {
+      let assert [found] = upload.files(request)
+      otp.send(started, found.path)
+      otp.sleep(10000)
+      http.text(200, "never")
+    })
+    Nil
+  })
+  let assert Some(path) = otp.receive(started, 2000)
+  assert file.read(path) == Ok("data")
+  otp.kill(worker)
+  otp.sleep(100)
+  assert _entries(directory) == []
+  let crashed = otp.spawn(fn() {
+    let _ = _send(receiver, body, 2, fn(_) {
+      let assert Ok(Nil) = Error("boom")
+      http.text(200, "never")
+    })
+    Nil
+  })
+  otp.sleep(200)
+  assert !otp.is_alive(crashed)
+  assert _entries(directory) == []
+}
+
+test "uploads beyond max_concurrent get 503" {
+  let receiver = _receiver(
+    Uploads("/tmp/hotspur-upload-test/busy", 1048576, 2, 6, 1, 0)
+  )
+  let body = _multipart([_field("a", "b")])
+  let done: otp.Subject(Int) = otp.new_subject()
+  let _ = otp.spawn(fn() {
+    let response = _send(receiver, body, 4, fn(_) {
+      otp.sleep(500)
+      http.text(200, "slow")
+    })
+    otp.send(done, response.status)
+  })
+  otp.sleep(150)
+  let busy = _send(receiver, body, 4, fn(_) { http.text(200, "fast") })
+  assert busy.status == 503
+  assert busy.header("retry-after") == Some("1")
+  assert otp.receive(done, 3000) == Some(200)
+}
+
+test "a manifest sent by a client is removed and never names files" {
+  let forged = http.default_request().with_header(
+    upload.manifest_header(),
+    "0123456789abcdef0123456789abcdef;a,a,text%2Fplain,1"
+  )
+  assert upload.strip(forged).header(upload.manifest_header()) == None
+  let outside = http.default_request().with_header(
+    upload.manifest_header(),
+    "../../etc;a,passwd,text%2Fplain,1"
+  )
+  assert upload.files(outside) == []
+}
+
+test "upload settings are read from [uploads]" {
+  let read = fn(toml: String) {
+    let assert Ok(parsed) = tome.parse(
+      "[database]\npath = \"x.sqlite3\"\n" + toml
+    )
+    match config.from(
+      "development",
+      parsed,
+      envolve.Source([]),
+      "config/development.toml"
+    ) {
+      Ok(loaded) -> Ok(loaded.uploads)
+      Error(message) -> Error(message)
+    }
+  }
+  assert read("") == Ok(config.default_uploads())
+  assert read("[uploads]\ndirectory = \"var/up\"\nmax_bytes = 99\nmax_disk = 0") ==
+  Ok(Uploads("var/up", 99, 8, 64, 16, 0))
+  let assert Error(message) = read("[uploads]\nmax_concurrent = 0")
+  assert string.contains(
+    message,
+    "[uploads] max_concurrent must be a whole number of at least 1"
+  )
+}
+
+test "a server streams uploads and still limits other bodies" {
+  let routes = [
+    hotspur.upload("/photos", fn(request) {
+      http.text(200, _describe(request))
+    }).limit_body(100000),
+    hotspur.post("/notes", fn(request) {
+      http.text(201, int.to_string(bit_array.byte_size(request.body)))
+    })
+  ]
+  let application = hotspur.Application(
+    routes,
+    [],
+    [],
+    hotspur.Environment.Test,
+    False
+  )
+  let directory = "/tmp/hotspur-upload-test/server"
+  let assert Ok(site) = hotspur.start_with(
+    whiplash.Options(0, 2, 16, 1024, 5000),
+    application,
+    config.Limits(1024, 5000, 16, 8, 5000),
+    _settings(directory)
+  )
+  let base = "http://127.0.0.1:" + int.to_string(site.port)
+  let photo = string.repeat("p", 70000)
+  let body = _multipart(
+    [_field("caption", "sea"), _file("photo", "sea.txt", photo)]
+  )
+  let assert Ok(request) = http.post(base + "/photos")
+  let request = request.with_header(
+    "content-type",
+    "multipart/form-data; boundary=XyZ"
+  ).with_body(
+    bit_array.from_string(body)
+  )
+  let assert Ok(uploaded) = httpc.send(request)
+  let assert Ok(small) = httpc.post_text(base + "/notes", "hello")
+  let assert Ok(large) = httpc.post_text(
+    base + "/notes",
+    string.repeat("n", 2000)
+  )
+  let assert Ok(forged) = httpc.send(
+    request.with_header("content-type", "text/plain").with_header(
+      upload.manifest_header(),
+      "x"
+    )
+  )
+  whiplash.stop(site)
+  assert uploaded.status == 200
+  assert uploaded.text() == Ok(
+    "caption=sea|photo=sea.txt:text/plain:70000:" + photo
+  )
+  assert small.status == 201
+  assert large.status == 413
+  assert forged.status == 415
+  assert _entries(directory) == []
+}
+
+test "wrapping an upload route's action keeps it an upload route" {
+  let route = hotspur.upload("/photos", fn(_) { http.text(200, "ok") }).limit_body(
+    10
+  )
+  let wrapped = route.with_action(fn(request) { route.action(request) })
+  assert wrapped.accepts_uploads()
+  assert wrapped.upload_limit() == Some(10)
+  assert !hotspur.get("/", fn(_) { http.text(200, "ok") }).with_action(fn(_) {
+    http.text(200, "x")
+  }).accepts_uploads()
+}

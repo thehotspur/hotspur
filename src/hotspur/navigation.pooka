@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Page navigation without full reloads, for apps that want it.
+////
+//// Add the script to a layout's `<head>`:
+////
+//// ```html
+//// <script src="/__hotspur/hotspur.js" defer></script>
+//// ```
+////
+//// Same-origin links and forms are then fetched in the background and the
+//// page body is swapped, with browser history kept. Controllers stay the
+//// same: a form that fails validation answers 422 with the form and its
+//// errors, and one that succeeds redirects (303) to the saved page.
+////
+//// A region replaces only part of a page. Mark it, and point links or
+//// forms at it:
+////
+//// ```html
+//// <form action="/books" data-hotspur-target="books">
+////   <input type="search" name="q">
+//// </form>
+//// <section data-hotspur-region="books">…</section>
+//// ```
+////
+//// The server may answer with the whole page; the browser takes the
+//// region from it. A controller that wants to send less can check
+//// `region(request)`. Responses that cannot be applied become ordinary
+//// page visits, `data-hotspur="false"` opts an element out, and every page
+//// still works with JavaScript off.
+
+module navigation
+
+import hotspur/assets
+import pooka/http
+import pooka/string
+
+/// Where Hotspur serves the script, in every environment.
+path() -> String {
+  "/__hotspur/hotspur.js"
+}
+
+/// The tag for a layout's `<head>`.
+script_tag() -> String {
+  "<script src=\"" + path() + "\" defer></script>"
+}
+
+/// Whether the navigation script sent this request.
+requested(request: http.Request) -> Bool {
+  request.header("hotspur-navigate") == Some("1")
+}
+
+/// The region a request asked for, when it asked for one.
+region(request: http.Request) -> Option(String) {
+  match request.header("hotspur-region") {
+    Some(name) if name != "" -> Some(name)
+    _ -> None
+  }
+}
+
+/// The script itself, for `path()`.
+response() -> Option(http.Response) {
+  match assets.framework_asset("hotspur.js") {
+    Some(bytes) -> Some(
+      http.response(200).with_body(bytes).with_header(
+        "content-type",
+        "text/javascript; charset=utf-8"
+      ).with_header("cache-control", "public, max-age=300").with_header(
+        "x-content-type-options",
+        "nosniff"
+      )
+    )
+    None -> None
+  }
+}
+
+/// Mark an HTML response as depending on the region asked for, so a cache
+/// never hands a region's answer to a whole-page visit.
+vary(response: http.Response) -> http.Response {
+  let html = match response.header("content-type") {
+    Some(media) -> string.starts_with(string.lowercase(media), "text/html")
+    None -> False
+  }
+  match #(html, response.header("vary")) {
+    #(False, _) -> response
+    #(True, None) -> response.with_header("vary", "hotspur-region")
+    #(True, Some(existing)) -> match string.contains(
+      string.lowercase(existing),
+      "hotspur-region"
+    ) || string.trim(existing) == "*" {
+      True -> response
+      False -> response.with_header("vary", existing + ", hotspur-region")
+    }
+  }
+}

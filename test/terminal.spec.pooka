@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module terminal_test
+
+import hotspur/terminal
+import pooka/env
+import pooka/string
+
+test "accents follow the colour setting" {
+  assert terminal.accent_when(False, "Usage") == "Usage"
+  let painted = terminal.accent_when(True, "Usage")
+  assert string.contains(painted, "38;2;255;106;0")
+  assert string.contains(painted, "Usage")
+}
+
+test "colour is off when NO_COLOR is set" {
+  let assert Ok(Nil) = env.set("NO_COLOR", "1")
+  assert !terminal.colour()
+  assert terminal.accent("a") == "a"
+  assert terminal.failure("b") == "b"
+  assert terminal.detail("c") == "c"
+  let assert Ok(Nil) = env.unset("NO_COLOR")
+}

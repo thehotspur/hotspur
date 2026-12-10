@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module model_generator_test
+
+import hotspur/cli/model_generator.{Field}
+
+test "declarations read a type, an optional marker or a reference" {
+  assert model_generator.field("title:string") == Ok(
+    Field("title", "string", False, None)
+  )
+  assert model_generator.field("summary:text:optional") == Ok(
+    Field("summary", "text", True, None)
+  )
+  assert model_generator.field("author_id:references:authors.id") ==
+  Ok(Field("author_id", "int", False, Some(#("authors", "id"))))
+}
+
+test "unknown types, an optional bool and the id field are refused" {
+  let assert Error(_) = model_generator.field("title:varchar")
+  let assert Error(_) = model_generator.field("done:bool:optional")
+  let assert Error(_) = model_generator.field("id:int")
+  let assert Error(_) = model_generator.field("Title:string")
+}
+
+test "each type has its column" {
+  assert model_generator.column(Field("pages", "int", False, None)) == "\"pages\" INTEGER NOT NULL"
+  assert model_generator.column(Field("price", "float", True, None)) == "\"price\" REAL"
+  assert model_generator.column(Field("done", "bool", False, None)) == "\"done\" INTEGER NOT NULL DEFAULT 0"
+  assert model_generator.column(Field("due_on", "date", False, None)) == "\"due_on\" TEXT NOT NULL"
+}

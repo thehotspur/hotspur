@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Hotspur's own look, shared by the pages it draws: the API docs, the
+//// development error page and the static error pages.
+////
+//// The welcome page's palette in light and dark, set quietly: a thin orange
+//// line across the top, hairline rules, medium-weight headings, small
+//// monospace labels, dark buttons and the orange kept for accents. Pages inline it (error pages must not
+//// depend on another request) or link it (the API docs serve it).
+
+module theme
+
+/// The shared stylesheet.
+css() -> String {
+  ":root{color-scheme:light dark;--accent:#ff6a00;--accent-ink:#c2410c;--ink:#211c1b;--body:#3f3632;--muted:#7a6d65;--paper:#fffaf4;--card:#fffdfb;--line:#ece3d9;--line-strong:#ddd0c3;--soft:#fff4e6;--code:#8a4a2b;--mark:#ffe3c2;--get:#2f6690;--post:#2e7d4f;--put:#8a5a00;--patch:#8a5a00;--delete:#b3261e;--sans:\"Instrument Sans\",\"Inter\",ui-sans-serif,system-ui,-apple-system,\"Segoe UI\",sans-serif;--mono:\"JetBrains Mono\",ui-monospace,SFMono-Regular,Menlo,monospace;font:400 15px/1.6 var(--sans)}\n" +
+  "@media (prefers-color-scheme:dark){:root{--accent-ink:#ff9a4d;--ink:#f3ede7;--body:#d6ccc4;--muted:#a3968c;--paper:#161312;--card:#1c1817;--line:#2c2522;--line-strong:#3b322d;--soft:#241d19;--code:#ffb26b;--mark:#4a2f17;--get:#8cc0ee;--post:#86d3a3;--put:#ffc46b;--patch:#ffc46b;--delete:#ff8f85}}\n" +
+  "*{box-sizing:border-box}\n" +
+  "body{margin:0;background:var(--paper);color:var(--body);border-top:3px solid var(--accent);-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}\n" +
+  "[hidden]{display:none!important}\n" +
+  "h1,h2,h3,strong,b{color:var(--ink)}\n" +
+  "h1,h2,h3{font-weight:500;letter-spacing:-.015em}\n" +
+  "strong,b{font-weight:500}\n" +
+  "code,pre,kbd,samp{font-family:var(--mono);font-size:.86em}\n" +
+  "textarea,input,select,button{font:inherit}\n" +
+  "a{color:var(--ink);text-decoration:underline;text-decoration-color:var(--line-strong);text-underline-offset:.2em;text-decoration-thickness:1px;transition:text-decoration-color .15s ease,color .15s ease}\n" +
+  "a:hover{text-decoration-color:var(--accent)}\n" +
+  ".quiet{color:var(--muted)}\n" +
+  ".problem{color:var(--delete);font-weight:500}\n" +
+  ".top{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:1.15rem clamp(1rem,4vw,2.5rem);border-bottom:1px solid var(--line);background:var(--paper)}\n" +
+  ".top small{display:block;font:400 .7rem/1.4 var(--mono);text-transform:uppercase;letter-spacing:.1em;color:var(--accent-ink)}\n" +
+  ".top h1{margin:.3rem 0 0;font-size:clamp(1.35rem,2.6vw,1.7rem);line-height:1.2;font-weight:500;letter-spacing:-.02em;overflow-wrap:anywhere}\n" +
+  ".sheet{max-width:64rem;padding:1.75rem clamp(1rem,4vw,2.5rem) 4rem}\n" +
+  ".lede{font-size:1.02rem;line-height:1.65;margin:0 0 1.5rem;color:var(--body);overflow-wrap:anywhere}\n" +
+  ".lede code,p code,li code{padding:.08rem .35rem;border:1px solid var(--line);border-radius:3px;background:var(--card);color:var(--code);font-size:.84em;white-space:nowrap}\n" +
+  ".card{background:var(--card);border:1px solid var(--line);border-radius:4px;padding:.25rem 1.1rem 1.1rem;margin-bottom:1rem}\n" +
+  ".label{font:400 .68rem/1.4 var(--mono);text-transform:uppercase;letter-spacing:.1em;color:var(--muted);margin:1.1rem 0 .5rem}\n" +
+  ".path{font-family:var(--mono);font-size:.86rem;font-weight:400;color:var(--code);overflow-wrap:anywhere}\n" +
+  ".excerpt{margin:.5rem 0 0;padding:.6rem 0;overflow:auto;background:var(--paper);border:1px solid var(--line);border-radius:3px;font-size:.84rem;line-height:1.7}\n" +
+  ".excerpt code>span,.excerpt code>mark{display:block;padding:0 .9rem;white-space:pre}\n" +
+  ".excerpt b{display:inline-block;min-width:2.5rem;color:var(--muted);font-weight:400;user-select:none}\n" +
+  ".details summary{cursor:pointer;padding:.7rem 0;color:var(--ink)}.details[open] summary{margin-bottom:.5rem}\n" +
+  ".excerpt .fault{background:var(--soft);box-shadow:inset 2px 0 0 var(--accent)}.excerpt mark{background:var(--mark);color:inherit}\n" +
+  ".grid{width:100%;border-collapse:collapse;font-size:.92rem}\n" +
+  ".grid th,.grid td{text-align:left;padding:.55rem .75rem .55rem 0;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}\n" +
+  ".grid th{font:400 .68rem/1.4 var(--mono);text-transform:uppercase;letter-spacing:.1em;color:var(--muted)}\n" +
+  ".grid td:first-child{color:var(--ink);font-weight:500;white-space:nowrap}\n" +
+  ".grid tbody tr:last-child td,.grid tbody tr:last-child th{border-bottom:0}\n" +
+  ".num{text-align:right!important;font-variant-numeric:tabular-nums}\n" +
+  ".status{font-family:var(--mono);font-weight:500}\n" +
+  ".status.s2{color:var(--post)}.status.s3{color:var(--get)}.status.s4{color:var(--put)}.status.s5{color:var(--delete)}\n" +
+  ".method{display:inline-block;min-width:3.6rem;padding:.05rem .4rem;border:1px solid currentColor;border-radius:3px;text-align:center;font:500 .68rem/1.6 var(--mono);letter-spacing:.06em;color:var(--muted);background:transparent}\n" +
+  ".method.get{color:var(--get)}.method.post{color:var(--post)}.method.put{color:var(--put)}.method.patch{color:var(--patch)}.method.delete{color:var(--delete)}\n" +
+  ".control,.sheet input:not([type=checkbox]):not([type=radio]):not([type=file]),.sheet select{box-sizing:border-box;height:2.3rem;padding:0 .7rem;border:1px solid var(--line-strong);border-radius:4px;background-color:var(--card);color:var(--ink);font-family:var(--sans);font-size:.9rem;line-height:2.3rem}\n" +
+  ".sheet select{appearance:none;-webkit-appearance:none;padding-right:2rem;background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),linear-gradient(135deg,var(--muted) 50%,transparent 50%);background-position:calc(100% - 15px) 52%,calc(100% - 10px) 52%;background-size:5px 5px;background-repeat:no-repeat}\n" +
+  ".grid th a{text-decoration:none;color:inherit}.grid th a:hover{color:var(--ink)}\n" +
+  ".sheet button:not([class]),.card button:not([class]){padding:.3rem .7rem;border:1px solid var(--line-strong);border-radius:4px;background:var(--card);color:var(--ink);font-size:.82rem;cursor:pointer;transition:border-color .15s ease}\n" +
+  ".sheet button:not([class]):hover,.card button:not([class]):hover{border-color:var(--ink)}\n" +
+  ".stack{margin:.25rem 0 0;padding-left:1.4rem;font-size:.92rem}\n" +
+  ".stack li{margin:.25rem 0;overflow-wrap:anywhere}\n" +
+  ".stack li.theirs{opacity:.55}\n" +
+  ".button,.tool-button{display:inline-flex;align-items:center;gap:.4rem;padding:.48rem .9rem;border:1px solid var(--ink);border-radius:4px;background:var(--ink);color:var(--paper);font:500 .88rem/1.3 var(--sans);text-decoration:none;cursor:pointer;transition:background .15s ease,border-color .15s ease}\n" +
+  ".button:hover,.tool-button:hover:not(:disabled){background:#000;border-color:#000;color:#fff}\n" +
+  "@media (prefers-color-scheme:dark){.button:hover,.tool-button:hover:not(:disabled){background:#fff;border-color:#fff;color:#000}}\n" +
+  ".button:focus-visible,.tool-button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}\n" +
+  "input:focus-visible,textarea:focus-visible,select:focus-visible{outline:none;border-color:var(--accent)!important;box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 18%,transparent)}\n"
+}

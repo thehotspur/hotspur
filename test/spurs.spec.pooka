@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module spurs_test
+
+import hotspur/cli/spurs.{Entry, Local, Release, Remote, Spur}
+import pooka/file
+import pooka/string
+
+_manifest() -> String {
+  "name = \"shop\"\nversion = \"1.0.0\"\n\n[dependencies]\nhotspur = \">= 0.1.0 and < 0.2.0\"\nnorman = \">= 1.0.0 and < 2.0.0\"\n\n[spurs]\nadmin = \"0.1.0\"\nlive = { path = \"../live\" }\nbeta = { git = \"https://github.com/ada/beta\", tag = \"v2\" }\n"
+}
+
+_catalogue() -> String {
+  "{\"spurs\": [{\"name\": \"admin\", \"repository\": \"https://github.com/thehotspur/admin\", \"description\": \"An admin panel\", \"kind\": \"runtime\", \"hotspur\": \">= 0.1.0 and < 0.2.0\", \"versions\": [\"0.1.0\"]}]}"
+}
+
+test "[spurs] lists versions, paths and git repositories" {
+  assert spurs.declared(_manifest()) == Ok([
+    Spur("admin", Release("0.1.0")),
+    Spur("live", Local("../live")),
+    Spur("beta", Remote("https://github.com/ada/beta", "v2")),
+  ])
+  assert spurs.declared("name = \"shop\"\n") == Ok([])
+  let assert Error(_) = spurs.declared("[spurs]\nAdmin = \"1\"\n")
+  let assert Error(_) = spurs.declared("[spurs]\nadmin = { color = \"red\" }\n")
+}
+
+test "spur names are plain" {
+  assert spurs.valid_name("dev_tools") == Ok(Nil)
+  let assert Error(_) = spurs.valid_name("Dev")
+  let assert Error(_) = spurs.valid_name("1st")
+  let assert Error(_) = spurs.valid_name("")
+}
+
+test "a catalogue release becomes a git dependency at its tag" {
+  let assert Ok(catalogue) = spurs.parse_catalogue(_catalogue())
+  assert spurs.dependency(Spur("admin", Release("0.1.0")), catalogue) == Ok(
+    "admin = { git = \"https://github.com/thehotspur/admin\", tag = \"v0.1.0\" }",
+  )
+  let assert Error(_) = spurs.dependency(
+    Spur("admin", Release("9.9.9")),
+    catalogue
+  )
+  let assert Error(_) = spurs.dependency(
+    Spur("ghost", Release("1.0.0")),
+    catalogue
+  )
+  assert spurs.dependency(Spur("live", Local("../live")), []) == Ok(
+    "live = { path = \"../live\" }",
+  )
+}
+
+test "the managed block is written, replaced and removed" {
+  let lines = ["admin = { path = \"../admin\" }"]
+  let assert Ok(once) = spurs.with_block(_manifest(), ["admin"], lines)
+  assert string.contains(
+    once,
+    spurs.begin_marker() + "\nadmin = { path = \"../admin\" }\n" + spurs.end_marker()
+  )
+  // The block sits at the end of [dependencies], before [spurs].
+  let assert [_, after_block] = string.split(once, spurs.end_marker())
+  assert string.contains(after_block, "[spurs]")
+  let assert Ok(twice) = spurs.with_block(once, ["admin"], lines)
+  assert twice == once
+  let assert Ok(none) = spurs.with_block(once, [], [])
+  assert !string.contains(none, spurs.begin_marker())
+  assert string.contains(none, "norman = ")
+}
+
+test "a spur may not also be an ordinary dependency" {
+  let manifest = "[dependencies]\nadmin = \">= 1.0.0\"\n"
+  let assert Error(message) = spurs.with_block(
+    manifest,
+    ["admin"],
+    ["admin = { path = \"x\" }"]
+  )
+  assert string.contains(message, "Remove `admin")
+}
+
+test "a manifest without [dependencies] gets one" {
+  let assert Ok(updated) = spurs.with_block(
+    "name = \"shop\"\n",
+    ["live"],
+    ["live = { path = \"../live\" }"]
+  )
+  assert string.contains(updated, "[dependencies]\n" + spurs.begin_marker())
+}
+
+test "adding a spur replaces or appends its line" {
+  let updated = spurs.with_spur(_manifest(), "admin", "\"0.2.0\"")
+  assert string.contains(updated, "admin = \"0.2.0\"")
+  assert !string.contains(updated, "admin = \"0.1.0\"")
+  let added = spurs.with_spur(
+    "name = \"shop\"\n",
+    "live",
+    "{ path = \"../live\" }"
+  )
+  assert string.ends_with(added, "[spurs]\nlive = { path = \"../live\" }\n")
+  let more = spurs.with_spur(added, "admin", "\"0.1.0\"")
+  assert string.ends_with(
+    more,
+    "live = { path = \"../live\" }\nadmin = \"0.1.0\"\n"
+  )
+}
+
+test "catalogues are checked, merged and written sorted" {
+  assert spurs.check_catalogue(_catalogue()) == []
+  let bad = "{\"spurs\": [{\"name\": \"Bad\", \"repository\": \"http://example.com\", \"kind\": \"other\", \"versions\": []}, {\"name\": \"Bad\", \"repository\": \"https://github.com/a/b\", \"versions\": [\"1\"]}]}"
+  let problems = spurs.check_catalogue(bad)
+  assert problems != []
+  let assert Ok(entries) = spurs.parse_catalogue(_catalogue())
+  let entry = Entry(
+    "admin",
+    "https://github.com/thehotspur/admin",
+    "An admin panel",
+    "runtime",
+    ">= 0.1.0",
+    ["0.2.0"]
+  )
+  let merged = spurs.merge(entries, entry)
+  let assert [only] = merged
+  assert only.versions == ["0.1.0", "0.2.0"]
+  let other = Entry(
+    "aaa",
+    "https://github.com/a/aaa",
+    "",
+    "development",
+    "",
+    ["1.0.0"]
+  )
+  let text = spurs.encode_catalogue(spurs.merge(merged, other))
+  let assert Ok([first, _]) = spurs.parse_catalogue(text)
+  assert first.name == "aaa"
+}
+
+test "a spur's own manifest names it and its Hotspur versions" {
+  let assert Ok(found) = spurs.read_manifest(
+    "name = \"admin\"\nhotspur = \">= 0.1.0\"\nkind = \"runtime\"\nusage = \"\"\"\nadmin.mount(app)\n\"\"\"\n"
+  )
+  assert found.name == "admin"
+  assert string.contains(found.usage, "admin.mount")
+  let assert Error(_) = spurs.read_manifest("name = \"admin\"\n")
+}
+
+test "templates are copied without replacing the app's files" {
+  let root = "build/spurs-templates"
+  let _ = file.delete_all(root)
+  let assert Ok(Nil) = file.create_directories(root + "/from/priv/static")
+  let assert Ok(Nil) = file.create_directories(root + "/to/priv/static")
+  let assert Ok(Nil) = file.write(root + "/from/priv/static/admin.css", "new")
+  let assert Ok(Nil) = file.write(root + "/from/README.spur.md", "notes")
+  let assert Ok(Nil) = file.write(root + "/to/priv/static/admin.css", "mine")
+  let assert Ok(Nil) = file.write(root + "/from/.gitkeep", "")
+  assert spurs.copy_templates(root + "/from", root + "/to") == [
+    "README.spur.md"
+  ]
+  assert file.read(root + "/to/priv/static/admin.css") == Ok("mine")
+}
+
+test "the spur badge shows the Hotspur mark and links to the catalogue" {
+  let badge = spurs.badge()
+  assert string.starts_with(
+    badge,
+    "[![Hotspur spur](https://img.shields.io/badge/hotspur-spur-"
+  )
+  assert string.contains(badge, "logo=data:image/svg%2Bxml;base64,")
+  assert string.ends_with(badge, "(https://github.com/thehotspur/catalogue)")
+}

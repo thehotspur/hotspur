@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module version_test
+
+import hotspur/cli/version
+import pooka/file
+import pooka/string
+
+test "the version matches pooka.toml" {
+  let assert Ok(manifest) = file.read("pooka.toml")
+  assert string.contains(
+    manifest,
+    "\nversion = \"" + version.current() + "\"\n"
+  )
+  assert version.line() == "hotspur " + version.current()
+}
+
+test "new projects depend on the compatible Hex range" {
+  assert version.dependency() == "\"" + version.compatible(version.current()) + "\""
+  assert version.compatible("0.1.0") == ">= 0.1.0 and < 0.2.0"
+  assert version.compatible("0.3.1") == ">= 0.3.1 and < 0.4.0"
+  assert version.compatible("v0.9.0") == ">= 0.9.0 and < 0.10.0"
+  assert version.compatible("1.0.0") == ">= 1.0.0 and < 2.0.0"
+  assert version.compatible("1.4.2") == ">= 1.4.2 and < 2.0.0"
+}
+
+test "versions are read with or without a v" {
+  assert version.parse("0.1.0") == Some(#(0, 1, 0))
+  assert version.parse("v1.12.3") == Some(#(1, 12, 3))
+  assert version.parse(" v2.0.0\n") == Some(#(2, 0, 0))
+  assert version.parse("0.2.0-rc.1") == None
+  assert version.parse("1.2") == None
+  assert version.parse("1.2.3.4") == None
+  assert version.parse("a.b.c") == None
+  assert version.parse("-1.0.0") == None
+  assert version.parse("") == None
+}
+
+test "only a higher release counts as newer" {
+  assert version.newer("0.1.0", "v0.1.1")
+  assert version.newer("0.1.0", "0.2.0")
+  assert version.newer("0.9.9", "1.0.0")
+  assert version.newer("0.9.0", "0.10.0")
+  assert !version.newer("0.1.0", "v0.1.0")
+  assert !version.newer("0.2.0", "0.1.9")
+  assert !version.newer("1.0.0", "0.99.99")
+  assert !version.newer("0.1.0", "0.2.0-rc.1")
+  assert !version.newer("0.1.0", "garbage")
+  assert !version.newer("garbage", "0.2.0")
+}
+
+test "the notice appears only for a newer release" {
+  assert version.notice("v" + version.current()) == None
+  assert version.notice("v0.0.1") == None
+  let assert Some(notice) = version.notice("v99.0.0")
+  assert string.contains(notice, "Hotspur 99.0.0 is available")
+  assert string.contains(notice, "you have " + version.current())
+  assert string.contains(notice, "install.sh | sh")
+}
+
+test "the tag is read from GitHub's latest release answer" {
+  assert version.tag_from(
+    "{\"tag_name\": \"v0.2.0\", \"name\": \"Hotspur v0.2.0\"}"
+  ) == Some(
+    "v0.2.0",
+  )
+  assert version.tag_from("{\"message\": \"Not Found\"}") == None
+  assert version.tag_from("{\"tag_name\": 3}") == None
+  assert version.tag_from("<html>rate limited</html>") == None
+  assert version.tag_from("") == None
+}
+
+test "a cached release is used for a day" {
+  let day = version.fresh_for()
+  assert version.cached("1000 v0.2.0\n", 1000) == Some("v0.2.0")
+  assert version.cached("1000 v0.2.0", 1000 + day - 1) == Some("v0.2.0")
+  assert version.cached("1000 v0.2.0", 1000 + day) == None
+  // A clock that moved backwards does not keep a stale answer forever.
+  assert version.cached("5000 v0.2.0", 1000) == None
+  assert version.cached("soon v0.2.0", 1000) == None
+  assert version.cached("v0.2.0", 1000) == None
+  assert version.cached("", 1000) == None
+}
+
+test "the check can be turned off" {
+  let none = fn(_name: String) { None }
+  assert !version.disabled(none)
+  let opted_out = fn(name: String) {
+    match name {
+      "HOTSPUR_NO_UPDATE_CHECK" -> Some("1")
+      _ -> None
+    }
+  }
+  assert version.disabled(opted_out)
+  let ci = fn(name: String) {
+    match name {
+      "CI" -> Some("true")
+      _ -> None
+    }
+  }
+  assert version.disabled(ci)
+  let off = fn(name: String) {
+    match name {
+      "CI" -> Some("false")
+      "HOTSPUR_NO_UPDATE_CHECK" -> Some("0")
+      _ -> None
+    }
+  }
+  assert !version.disabled(off)
+  let empty = fn(_name: String) { Some("") }
+  assert !version.disabled(empty)
+}

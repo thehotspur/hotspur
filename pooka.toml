@@ -1,0 +1,39 @@
+name = "hotspur"
+version = "0.1.0"
+description = "A web framework for Pooka on Whiplash"
+licences = ["Apache-2.0"]
+repository = { type = "github", user = "thehotspur", repo = "hotspur" }
+links = [
+  { title = "Issues", href = "https://github.com/thehotspur/hotspur/issues" },
+  { title = "Compiler", href = "https://github.com/pooka-lang/pooka" },
+]
+
+[dependencies]
+arglet = ">= 1.0.0 and < 2.0.0"
+keystone = ">= 1.0.0 and < 2.0.0"
+envolve = ">= 1.0.0 and < 2.0.0"
+pooka_http = ">= 1.0.0 and < 2.0.0"
+pooka_otp = ">= 1.4.0 and < 2.0.0"
+pooka_stdlib = ">= 0.6.0 and < 1.0.0"
+whiplash = ">= 1.1.0 and < 2.0.0"
+sqliter = ">= 1.0.0 and < 2.0.0"
+norman = ">= 1.0.0 and < 2.0.0"
+tome = ">= 1.0.0 and < 2.0.0"
+tuck = ">= 1.1.0 and < 2.0.0"
+loggit = ">= 1.0.0 and < 2.0.0"
+tattle = ">= 1.0.0 and < 2.0.0"
+pooka_json = ">= 1.0.0 and < 2.0.0"
+pooka_httpc = ">= 1.0.0 and < 2.0.0"
+brochure = ">= 1.0.0 and < 2.0.0"
+socklet = ">= 1.0.0 and < 2.0.0"
+curtain = ">= 1.0.0 and < 2.0.0"
+formdata = ">= 1.0.0 and < 2.0.0"
+cookiejar = ">= 1.0.0 and < 2.0.0"
+megaphone = ">= 1.0.0 and < 2.0.0"
+ushers = ">= 1.0.0 and < 2.0.0"
+porch = ">= 1.0.0 and < 2.0.0"
+shapely = ">= 1.0.0 and < 2.0.0"
+ticktock = ">= 1.0.0 and < 2.0.0"
+crayons = ">= 1.0.0 and < 2.0.0"
+plurally = ">= 1.0.0 and < 2.0.0"
+hiccup = ">= 1.0.0 and < 2.0.0"

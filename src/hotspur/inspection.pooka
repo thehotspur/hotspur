@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// What a running application tells about itself: its route table and
+//// its OpenAPI document. `hotspur routes` and `hotspur openapi export` ask
+//// for them; under `hotspur serve` the table is published as the app
+//// starts.
+
+module inspection
+
+import brochure
+import hotspur as app
+import hotspur/managed
+import hotspur/terminal
+import pooka/env
+import pooka/file
+import pooka/http
+import pooka/int
+import pooka/io
+import pooka/json.{JString, Json}
+import pooka/list
+import pooka/result
+import pooka/string
+import tome
+
+/// Publish the table only once a development listener has started.
+publish_routes(routes: List(app.Route)) -> Nil {
+  managed.publish_routes(
+    format_routes(routes, False),
+    format_routes(routes, True)
+  )
+}
+
+/// Handle CLI inspection before opening a listener.
+inspect_routes(routes: List(app.Route)) -> Result(Bool, String) {
+  match env.args() {
+    ["--hotspur-routes"] -> {
+      io.println(format_routes(routes, False))
+      Ok(True)
+    }
+    ["--hotspur-routes", "--colour"] -> {
+      io.println(format_routes(routes, True))
+      Ok(True)
+    }
+    ["--hotspur-openapi", path] -> {
+      let document = openapi(routes, package_name())
+      result.map_error(file.write(path, json.encode(document) + "\n"), fn(_) {
+        "Could not write " + path
+      })?
+      Ok(True)
+    }
+    _ -> Ok(False)
+  }
+}
+
+/// Format routes in dispatch order. Widths use unstyled text.
+format_routes(routes: List(app.Route), colour: Bool) -> String {
+  match routes {
+    [] -> "No application routes registered."
+    _ -> {
+      let rows = list.map(routes, fn(route) {
+        let action = match route.name {
+          Some(name) -> name
+          None -> "—"
+        }
+        #(http.method_to_string(route.method), route.path, action)
+      })
+      // Dashed rules frame the header and the total, as `cloc` does.
+      let #(method_width, path_width) = list.fold(
+        rows,
+        #(6, 4),
+        fn(widths, row) {
+          #(
+            int.max(widths.0, string.length(row.0)),
+            int.max(widths.1, string.length(row.1))
+          )
+        }
+      )
+      let line = fn(method: String, path: String, action: String) {
+        _pad(method, method_width + 3) + _pad(path, path_width + 3) + action
+      }
+      let header = line("Method", "Path", "Action")
+      let width = list.fold(rows, string.length(header), fn(widest, row) {
+        int.max(widest, string.length(line(row.0, row.1, row.2)))
+      })
+      let rule = string.repeat("-", width)
+      let lines = list.map(rows, fn(row) {
+        terminal.accent_when(colour, _pad(row.0, method_width + 3)) +
+        _pad(row.1, path_width + 3) + row.2
+      })
+      let count = list.length(rows)
+      let footer = match count {
+        1 -> "SUM: 1 route"
+        _ -> "SUM: " + int.to_string(count) + " routes"
+      }
+      string.join(
+        list.concat([rule, header, rule, ..lines], [rule, footer, rule]),
+        "\n"
+      )
+    }
+  }
+}
+
+_pad(text: String, width: Int) -> String {
+  text + string.repeat(" ", width - string.length(text))
+}
+
+/// The package name in `pooka.toml`, or `Hotspur`.
+package_name() -> String {
+  match file.read("pooka.toml") {
+    Ok(source) -> match tome.parse(source) {
+      Ok(config) -> match tome.get(config, "name") {
+        Some(tome.TString(name)) -> name
+        _ -> "Hotspur"
+      }
+      Error(_) -> "Hotspur"
+    }
+    Error(_) -> "Hotspur"
+  }
+}
+
+/// The OpenAPI document of the routes that carry a contract. Only
+/// explicitly documented routes are part of the API. Brochure writes it.
+openapi(routes: List(app.Route), title: String) -> Json {
+  list.fold(
+    routes,
+    brochure.document(title, "1.0.0"),
+    fn(document, route: app.Route) {
+      match route.contract {
+        Some(contract) -> brochure.with_operation(
+          document,
+          _operation(route, contract)
+        )
+        None -> document
+      }
+    }
+  )
+  |> brochure.to_json
+}
+
+_operation(route: app.Route, contract: app.Contract) -> brochure.Operation {
+  let operation =
+  brochure.operation(route.method, route.path, contract.summary)
+  |> brochure.with_response(contract.response)
+  |> brochure.responding(contract.status())
+  let operation = match contract.request {
+    Some(schema) -> brochure.with_request(operation, schema)
+    None -> operation
+  }
+  let operation = match route.name {
+    Some(name) -> brochure.with_id(operation, name)
+    None -> operation
+  }
+  let operation = match contract.bearer_required() {
+    True -> brochure.with_bearer(operation)
+    False -> operation
+  }
+  let operation = list.fold(
+    contract.query_parameters(),
+    operation,
+    fn(found, parameter) {
+      brochure.with_query(
+        found,
+        _text(parameter, "name"),
+        _text(parameter, "description"),
+        match json.get(parameter, "schema") {
+          Some(schema) -> schema
+          None -> json.JObject([])
+        },
+        False
+      )
+    }
+  )
+  list.fold(contract.failure_statuses(), operation, brochure.failing)
+}
+
+_text(value: Json, key: String) -> String {
+  match json.get(value, key) {
+    Some(JString(text)) -> text
+    _ -> ""
+  }
+}

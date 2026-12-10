@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// The CLI's commands that drive Pooka: preparing the development
+//// database, building and staging a release, and listing routes.
+
+module commands
+
+import hotspur as app
+import hotspur/app as app_runtime
+import hotspur/cli/serve
+import hotspur/config
+import hotspur/inspection
+import hotspur/development
+import hotspur/terminal
+import pooka/file
+import pooka/io
+import pooka/list
+import pooka/path
+import pooka/process
+import pooka/result
+import pooka/string
+import tome
+
+/// Download dependencies and create or migrate the development database.
+setup() -> Result(Nil, String) {
+  run_pooka(["deps", "download"])?
+  let settings = development.settings()?
+  let _ = development.migrate(settings)?
+  Ok(Nil)
+}
+
+/// Build the release with production settings and stage it in
+/// `build/prod`, ready to copy to a server.
+build() -> Result(Nil, String) {
+  let _ = config.load("production")?
+  run_pooka(["build", "--target", "prod"])?
+  let package = inspection.package_name()
+  _stage(package, _resources(package))
+}
+
+// A production build leaves out each package's priv directory, which the
+// compiler only adds when it exports a shipment. The staged site runs from
+// build/prod/erlang, so copy every package's priv beside its ebin, where
+// code:priv_dir looks: native libraries such as Sqliter's need it.
+_resources(package: String) -> List(#(String, String)) {
+  let locked = match file.read("pooka.lock") {
+    Ok(source) -> match tome.parse(source) {
+      Ok(lock) -> match tome.get(lock, "packages") {
+        Some(tome.TArray(entries)) -> entries
+        _ -> []
+      }
+      Error(_) -> []
+    }
+    Error(_) -> []
+  }
+  let dependencies = list.filter_map(locked, fn(entry) {
+    match #(
+      tome.get(entry, "name"),
+      tome.get(entry, "version"),
+      tome.get(entry, "path")
+    ) {
+      #(Some(tome.TString(name)), _, Some(tome.TString(path))) -> Some(
+        #(name, path + "/priv")
+      )
+      #(Some(tome.TString(name)), Some(tome.TString(version)), None) -> Some(
+        #(name, "build/packages/" + name + "-" + version + "/priv")
+      )
+      _ -> None
+    }
+  })
+  [#(package, "priv"), ..dependencies]
+}
+
+/// Run `pooka` with these arguments, showing its output only if it fails.
+run_pooka(args: List(String)) -> Result(Nil, String) {
+  _run_pooka(args, False)
+}
+
+/// Route inspection keeps stdout focused on the table.
+routes() -> Result(Nil, String) {
+  let colour = terminal.colour()
+  let live = match app_runtime.environment() {
+    app.Environment.Development -> serve.live_routes(colour)
+    _ -> None
+  }
+  match live {
+    Some(table) -> {
+      io.println(table)
+      Ok(Nil)
+    }
+    None -> {
+      let args = match colour {
+        True -> ["run", "--", "--hotspur-routes", "--colour"]
+        False -> ["run", "--", "--hotspur-routes"]
+      }
+      _run_pooka(args, True)
+    }
+  }
+}
+
+_run_pooka(args: List(String), show_stdout: Bool) -> Result(Nil, String) {
+  match process.run("pooka", args) {
+    Ok(output) -> {
+      match output.status {
+        0 -> {
+          match show_stdout {
+            True -> io.print(output.stdout)
+            False -> Nil
+          }
+          Ok(Nil)
+        }
+        _ -> {
+          io.eprint(serve.without_progress(output.stderr))
+          io.print(serve.without_progress(output.stdout))
+          Error("pooka " + string.join(args, " ") + " failed")
+        }
+      }
+    }
+    Error(_) -> Error("Could not start Pooka. Check that pooka is on PATH.")
+  }
+}
+
+// --- production staging ---------------------------------------------------------
+
+// Copy what the staged site needs at run time into build/prod: each
+// package's priv directory, the production configuration, views, assets and
+// priv files, and a `start` launcher.
+_stage(package: String, resources: List(#(String, String))) -> Result(
+  Nil,
+  String
+) {
+  let destination = "build/prod/site"
+  let _ = list.try_each(resources, fn(resource: #(String, String)) {
+    let #(name, source) = resource
+    let target = path.join(["build/prod/erlang", name])
+    match #(_is_directory(source), _is_directory(target)) {
+      #(True, True) -> _copy_tree(source, path.join([target, "priv"]))
+      _ -> Ok(Nil)
+    }
+  })?
+  _copy(
+    "config/production.toml",
+    path.join([destination, "config/production.toml"]),
+  )?
+  let views =
+  list.filter(_tree("src"), fn(found) {
+    string.ends_with(found, ".tuck.html") || string.ends_with(found, ".tuck")
+  })
+  let _ = list.try_each(
+    list.flatten([views, _tree("assets"), _tree("priv")]),
+    fn(found) { _copy(found, path.join([destination, found])) },
+  )?
+  _launcher(destination, package)
+}
+
+_is_directory(found: String) -> Bool {
+  file.is_directory(found) == Ok(True)
+}
+
+// Every regular file under `root`, as `root/...` paths. Linked files count;
+// linked folders are not followed, so a link cannot make a loop.
+_tree(root: String) -> List(String) {
+  match file.list_directory(root) {
+    Ok(names) -> list.flat_map(list.sort(names), fn(name) {
+      let entry = path.join([root, name])
+      match file.link_info(entry) {
+        Ok(found) if found.kind == file.FileKind.Directory -> _tree(entry)
+        Ok(found) if found.kind == file.FileKind.Regular -> [entry]
+        Ok(found) if found.kind == file.FileKind.Symlink -> match file.info(
+          entry
+        ) {
+          Ok(target) if target.kind == file.FileKind.Regular -> [entry]
+          _ -> []
+        }
+        _ -> []
+      }
+    })
+    Error(_) -> []
+  }
+}
+
+// Replace the previous copy, so resources deleted from a package stay deleted.
+_copy_tree(source: String, target: String) -> Result(Nil, String) {
+  let _ = file.delete_all(target)
+  list.try_each(_tree(source), fn(found) {
+    _copy(
+      found,
+      path.join([target, string.drop_start(found, string.length(source) + 1)])
+    )
+  })
+}
+
+_copy(from: String, to: String) -> Result(Nil, String) {
+  let _ = result.map_error(
+    file.create_directories(path.dirname(to)),
+    fn(problem) {
+      "Could not stage " + to + ": " + problem.message
+    }
+  )?
+  result.map_error(file.copy(from, to), fn(problem) {
+    "Could not stage " + from + ": " + problem.message
+  })
+}
+
+_launcher(destination: String, package: String) -> Result(Nil, String) {
+  let start = path.join([destination, "start"])
+  let quote = "'\"'\"'"
+  let script = string.join(
+    [
+      "#!/bin/sh",
+      "set -eu",
+      "cd \"$(dirname \"$0\")\"",
+      "export HOTSPUR_ENV=production",
+      "export ERL_LIBS=\"$PWD/../erlang\"",
+      "exec erl -noshell -eval '{ok, _} = application:ensure_all_started(" + package + "), " + quote + "pooka@" + package + "@main" + quote + ":main(), halt(0).' -extra \"$@\"",
+      "",
+    ],
+    "\n",
+  )
+  let failed = fn(problem: file.FileError) {
+    "Could not stage " + start + ": " + problem.message
+  }
+  let _ = result.map_error(file.write(start, script), failed)?
+  result.map_error(file.set_mode(start, 0o755), failed)
+}

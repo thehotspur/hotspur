@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Timing for Hotspur applications, through Ticktock and Tattle.
+////
+//// `Requests(bus)` sends a span for every request to a Tattle bus you
+//// own, with only the method as metadata. `database(bus)` forwards Norman's
+//// query events to a bus, and `request_queries()` adds each query to the
+//// current request's timeline, which the development log line and the
+//// `Server-Timing` header show. SQL and values are never recorded.
+
+module telemetry
+
+import hotspur
+import hotspur/diagnostics
+import norman
+import pooka/http
+import tattle
+import ticktock
+
+/// The middleware that sends each request as a span named `http.request`.
+class Requests(bus: tattle.Bus(ticktock.Request)) with hotspur.Middleware {
+  call(request: http.Request, next: fn(http.Request) -> http.Response) -> http.Response {
+    ticktock.spans(bus, next)(request)
+  }
+}
+
+/// Forward Norman's query events to a Tattle bus, as
+/// `norman.query.stop` and the like.
+database(bus: tattle.Bus(norman.Event)) -> fn(norman.Event) -> Nil {
+  ticktock.forward_queries(bus)
+}
+
+/// An observer for Norman repositories that adds each finished query to
+/// the current request's timeline.
+///
+/// ```pooka
+/// module main
+///
+/// import hotspur/telemetry
+/// import norman
+/// import norman/sqlite
+/// import sqliter
+/// import sqliter/value
+///
+/// class Book(id: Int, title: String)
+///
+/// schema() -> norman.Schema(Book, Int) {
+///   let id = norman.integer_key("id", fn(book: Book) { book.id }).generated()
+///   let title = norman.text_column("title", fn(book: Book) { book.title })
+///   norman.schema("books", id, [title.field()], fn(row) {
+///     Ok(Book(id.column.read(row)?, title.read(row)?))
+///   })
+/// }
+///
+/// main() {
+///   let outcome = sqliter.with_connection(sqliter.Memory(), sqliter.defaults(), fn(db) {
+///     let _ = sqliter.execute(
+///       db,
+///       "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL)",
+///       value.none()
+///     )?
+///     // Each query joins the current request's timeline.
+///     let books = sqlite.table(db, schema()).observed(telemetry.request_queries())
+///     books.insert(Book(0, "Emma"))
+///   })
+///   assert outcome == Ok(Book(1, "Emma"))
+/// }
+/// ```
+request_queries() -> fn(norman.Event) -> Nil {
+  fn(event: norman.Event) {
+    match event.stage {
+      norman.EventStage.Start -> Nil
+      norman.EventStage.Stop -> diagnostics.query(
+        event.table,
+        event.operation,
+        event.elapsed_ms * 1000,
+        False
+      )
+      norman.EventStage.Failed -> diagnostics.query(
+        event.table,
+        event.operation,
+        event.elapsed_ms * 1000,
+        True
+      )
+    }
+  }
+}
+
+/// Both: forward to a Tattle bus and add to the request's timeline.
+database_and_request(bus: tattle.Bus(norman.Event)) -> fn(norman.Event) -> Nil {
+  let forward = database(bus)
+  let record = request_queries()
+  fn(event: norman.Event) {
+    forward(event)
+    record(event)
+  }
+}

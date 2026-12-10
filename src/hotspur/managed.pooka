@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// The application's side of `hotspur serve`: whether serve started it,
+//// the connection that stops it when serve goes, request timing for the
+//// development log, and the route table it publishes for `hotspur routes`.
+
+module managed
+
+import loggit
+import pooka/bit_array
+import pooka/cleanup
+import pooka/crypto
+import pooka/encoding
+import pooka/env
+import pooka/file
+import pooka/http
+import pooka/int
+import pooka/string
+import pooka/otp
+import pooka/process
+import pooka/time
+import socklet
+
+/// Whether `hotspur serve` started this app.
+managed() -> Bool {
+  match #(env.get("HOTSPUR_SERVE_PORT"), env.get("HOTSPUR_SERVE_TOKEN")) {
+    #(Ok(Some(_)), Ok(Some(_))) -> True
+    _ -> False
+  }
+}
+
+/// Whether `hotspur serve` asked for colour.
+colour() -> Bool {
+  env.get("HOTSPUR_COLOUR") == Ok(Some("1"))
+}
+
+/// Connect to the `hotspur serve` that started this app, and stop the app
+/// when it goes. Outside `serve` this does nothing. If the CLI cannot be
+/// reached within three seconds, the app stops at once.
+watch() -> Nil {
+  match #(env.get("HOTSPUR_SERVE_PORT"), env.get("HOTSPUR_SERVE_TOKEN")) {
+    #(Ok(Some(number)), Ok(Some(token))) -> match int.parse(number) {
+      Ok(port) -> {
+        let answer: otp.Subject(Bool) = otp.new_subject()
+        let _ = otp.spawn(fn() { _watch_cli(answer, port, token) })
+        match otp.receive(answer, 3000) {
+          Some(True) -> Nil
+          _ -> process.exit(1)
+        }
+      }
+      Error(_) -> Nil
+    }
+    _ -> Nil
+  }
+}
+
+_watch_cli(answer: otp.Subject(Bool), port: Int, token: String) -> Nil {
+  match socklet.connect("127.0.0.1", port, 1000) {
+    Ok(socket) -> match socklet.send(socket, bit_array.from_string(token)) {
+      Ok(Nil) -> {
+        otp.send(answer, True)
+        _until_closed(socket)
+        process.exit(0)
+      }
+      Error(_) -> otp.send(answer, False)
+    }
+    Error(_) -> otp.send(answer, False)
+  }
+}
+
+_until_closed(socket: socklet.Socket) -> Nil {
+  match socklet.receive(socket, 3600000) {
+    Error("timeout") -> _until_closed(socket)
+    Ok(_) -> _until_closed(socket)
+    Error(_) -> Nil
+  }
+}
+
+/// Time a handler, reporting how long it took in microseconds, with the
+/// response or `None` if it crashed. The crash carries on afterwards, and a
+/// failing report never disturbs the response.
+observe(
+  work: fn() -> http.Response,
+  report: fn(Option(http.Response), Int) -> Nil
+) -> http.Response {
+  let started = time.monotonic_now()
+  let response = cleanup.on_crash(work, fn() {
+    let _ = loggit.attempt(fn() {
+      report(None, started.microseconds_until(time.monotonic_now()))
+    })
+    Nil
+  })
+  let _ = loggit.attempt(fn() {
+    report(Some(response), started.microseconds_until(time.monotonic_now()))
+  })
+  response
+}
+
+// --- the route table ----------------------------------------------------------
+
+// The discovery file holds only a loopback port and a per-VM token. A
+// stale file falls back to normal inspection once the server has exited.
+/// The file that tells `hotspur routes` where the running app publishes
+/// its table.
+route_file() -> String {
+  "build/.hotspur-routes"
+}
+
+/// Serve the app's route table, plain and coloured, to `hotspur routes`
+/// for as long as the calling process lives. Only under `serve`.
+publish_routes(plain: String, coloured: String) -> Nil {
+  match managed() {
+    False -> Nil
+    True -> {
+      let owner = otp.me()
+      let _ = otp.spawn(fn() { _route_listener(owner, plain, coloured) })
+      Nil
+    }
+  }
+}
+
+_route_listener(owner: Pid, plain: String, coloured: String) -> Nil {
+  match socklet.listen("127.0.0.1", 0) {
+    Error(_) -> Nil
+    Ok(listener) -> {
+      let watch = otp.monitor(owner)
+      let assert Ok(port) = socklet.listener_port(listener)
+      let token = crypto.random_bytes(32)
+      cleanup.always(
+        fn() {
+          match _publish_descriptor(port, token) {
+            Ok(Nil) -> _serve_tables(listener, watch, token, plain, coloured)
+            Error(_) -> Nil
+          }
+        },
+        fn() { socklet.close_listener(listener) }
+      )
+    }
+  }
+}
+
+// Rename after the write, so readers never see a partial descriptor.
+_publish_descriptor(port: Int, token: BitArray) -> Result(Nil, String) {
+  let temporary = route_file() + "." + encoding.to_hex(token)
+  let _ = file.create_directories("build")
+  let written = match file.write_bytes(temporary, <<port:16, token:bits>>) {
+    Ok(Nil) -> match file.rename(temporary, route_file()) {
+      Ok(Nil) -> Ok(Nil)
+      Error(problem) -> Error(problem.message)
+    }
+    Error(problem) -> Error(problem.message)
+  }
+  let _ = file.delete(temporary)
+  written
+}
+
+_serve_tables(
+  listener: socklet.Listener,
+  watch: otp.Monitor,
+  token: BitArray,
+  plain: String,
+  coloured: String
+) -> Nil {
+  match otp.wait_down(watch, 0) {
+    Some(_) -> Nil
+    None -> match socklet.accept(listener, 250) {
+      Ok(client) -> {
+        let table = match socklet.receive_exactly(client, 33, 150) {
+          Ok(<<sent:bytes-size(32), mode>>) if sent == token -> match mode {
+            1 -> Some(coloured)
+            _ -> Some(plain)
+          }
+          _ -> None
+        }
+        let _ = match table {
+          Some(text) -> socklet.send(client, _frame(text))
+          None -> Ok(Nil)
+        }
+        socklet.close(client)
+        _serve_tables(listener, watch, token, plain, coloured)
+      }
+      Error("timeout") -> _serve_tables(listener, watch, token, plain, coloured)
+      Error(_) -> Nil
+    }
+  }
+}
+
+// A length, then the text.
+_frame(text: String) -> BitArray {
+  let bytes = bit_array.from_string(text)
+  <<bit_array.byte_size(bytes):32, bytes:bits>>
+}
+
+// --- the development log -------------------------------------------------------
+
+// ` · 3 queries in 1.2 ms`, from the development Server-Timing header.
+_queries_note(response: Option(http.Response)) -> String {
+  match response {
+    Some(reply) -> match reply.header("server-timing") {
+      Some(timing) -> match #(
+        string.split_once(timing, "desc=\""),
+        string.split_once(timing, ";dur=")
+      ) {
+        #(Some(#(_, rest)), Some(#(_, dur))) -> match string.split_once(
+          rest,
+          "\""
+        ) {
+          Some(#(desc, _)) -> " · " + desc + " in " + dur + " ms"
+          None -> ""
+        }
+        _ -> ""
+      }
+      None -> ""
+    }
+    None -> ""
+  }
+}
+
+/// Log one completion line per request, with its status, time and
+/// queries, for an app that `hotspur serve` runs.
+log_request(
+  request: http.Request,
+  handle: fn(http.Request) -> http.Response
+) -> http.Response {
+  observe(fn() { handle(request) }, fn(response, elapsed) {
+    let method = http.method_to_string(request.method)
+    let duration = int.to_string(elapsed)
+    let #(level, status) = match response {
+      Some(reply) -> #(loggit.Level.Info, int.to_string(reply.status))
+      None -> #(loggit.Level.Error, "failed")
+    }
+    loggit.log(
+      level,
+      method + " " + request.path + " " + status + " in " + duration + " µs" + _queries_note(
+        response
+      ),
+      [
+        #("method", method),
+        #("path", request.path),
+        #("status", status),
+        #("duration_us", duration),
+        #("request_id", match response {
+          Some(reply) -> match reply.header("x-request-id") {
+            Some(id) -> id
+            None -> ""
+          }
+          None -> ""
+        })
+      ]
+    )
+  })
+}
+
+/// Say the app is listening, once its workers have started. Only under
+/// `hotspur serve`, whose console shows Hotspur's own log lines.
+announce(port: Int) -> Nil {
+  match managed() {
+    True -> {
+      let colour = match colour() {
+        True -> loggit.Colour.Always
+        False -> loggit.Colour.Never
+      }
+      let _ = loggit.install_console(colour)
+      let _ = loggit.set_level(loggit.Level.Info)
+      let port = int.to_string(port)
+      loggit.log(
+        loggit.Level.Info,
+        "Hotspur listening on port " + port,
+        [#("port", port)]
+      )
+    }
+    False -> Nil
+  }
+}

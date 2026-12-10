@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Configuration and SQLite migrations for each environment.
+
+module development
+
+import hotspur/config
+import pooka/env
+import pooka/file
+import pooka/int
+import pooka/list
+import pooka/result
+import pooka/string
+import sqliter
+import sqliter/row
+import sqliter/value
+
+/// What the SQLite database tasks need: the port, for `serve`, and the
+/// database file. Built from `config`, so it follows the same files and
+/// environment variables as the app.
+class Settings(port: Int, database: String)
+
+/// The development settings: the database path and the port.
+settings() -> Result(Settings, String) {
+  for_environment("development")
+}
+
+/// The settings of the environment the app runs in, as `config.current`.
+current() -> Result(Settings, String) {
+  for_environment(config.current_environment())
+}
+
+/// The settings of a named environment, read through `config.load`. Only
+/// SQLite databases have database tasks in Hotspur so far.
+for_environment(name: String) -> Result(Settings, String) {
+  let loaded = config.load(name)?
+  match loaded.database.adapter {
+    config.Adapter.Sqlite -> Ok(
+      Settings(loaded.server.port, loaded.database.path)
+    )
+    adapter -> Error(
+      "Hotspur's database tasks work with SQLite, and the " + name + " database is " + config.adapter_name(
+        adapter
+      ) + ". Run its migrations with that database's own tools."
+    )
+  }
+}
+
+/// The port to listen on: `--port` or `-p` on the command line, then
+/// `PORT`, then `default`.
+port(default: Int) -> Result(Int, String) {
+  match env.args() {
+    [] -> Ok(default)
+    ["--port", value] -> match int.parse(value) {
+      Ok(port) if port > 0 && port <= 65535 -> Ok(port)
+      _ -> Error("Port must be between 1 and 65535")
+    }
+    _ -> Error("Usage: hotspur serve [--port PORT]")
+  }
+}
+
+/// Apply pending migrations from `priv/migrations` and return their names.
+/// Each migration and its history record commit together, so a failure
+/// leaves every earlier migration applied and nothing of the failed one.
+migrate(settings: Settings) -> Result(List(String), String) {
+  migrate_from(settings, "priv/migrations")
+}
+
+/// `migrate` with migrations from another folder.
+migrate_from(settings: Settings, folder: String) -> Result(List(String), String) {
+  let parent = settings.database |> string.split("/") |> list.reverse |> list.drop(
+    1
+  ) |> list.reverse |> string.join("/")
+  let _ = match parent {
+    "" -> Ok(Nil)
+    _ -> result.map_error(file.create_directories(parent), fn(_) {
+      "Could not create " + parent
+    })
+  }?
+  let names = migrations_in(folder)?
+  let migrated = sqliter.with_connection(
+    sqliter.File(settings.database),
+    sqliter.defaults(),
+    fn(db) {
+      let _ = result.map_error(
+        sqliter.execute(
+          db,
+          "CREATE TABLE IF NOT EXISTS hotspur_migrations (name TEXT PRIMARY KEY)",
+          value.none()
+        ),
+        fn(problem) {
+          "Could not prepare migration history: " + problem.message
+        }
+      )?
+      _apply(db, folder, names, [])
+    }
+  )
+  match migrated {
+    Ok(applied) -> Ok(applied)
+    Error(problem) -> match problem.callback {
+      Some(message) -> Error(message)
+      None -> Error("Could not open " + settings.database)
+    }
+  }
+}
+
+// Each migration runs in its own IMMEDIATE transaction, which also checks
+// the history: a second `migrate` running at the same time waits for the
+// lock, then finds the migration recorded and skips it.
+_apply(
+  db: sqliter.Connection,
+  folder: String,
+  names: List(String),
+  applied: List(String)
+) -> Result(List(String), String) {
+  match names {
+    [] -> Ok(list.reverse(applied))
+    [name, ..rest] -> {
+      let parameters = value.Positional([value.Text(name)])
+      let outcome = sqliter.transaction(
+        db,
+        sqliter.TransactionMode.Immediate,
+        fn(tx) {
+          let found = result.map_error(
+            sqliter.query_optional(
+              tx,
+              "SELECT name FROM hotspur_migrations WHERE name = ?",
+              parameters
+            ),
+            fn(problem) {
+              "Could not read migration history: " + problem.message
+            }
+          )?
+          match found {
+            Some(_) -> Ok(False)
+            None -> {
+              let sql = result.map_error(file.read(folder + "/" + name), fn(_) {
+                "Could not read " + folder + "/" + name
+              })?
+              let _ = result.map_error(
+                sqliter.execute_script(tx, sql),
+                fn(problem) {
+                  "Migration " + name + " failed: " + problem.cause.message + ". Nothing from it was applied."
+                }
+              )?
+              let _ = result.map_error(
+                sqliter.execute(
+                  tx,
+                  "INSERT INTO hotspur_migrations (name) VALUES (?)",
+                  parameters
+                ),
+                fn(problem) { "Could not record " + name + ": " + problem.message }
+              )?
+              Ok(True)
+            }
+          }
+        }
+      )
+      match outcome {
+        Ok(True) -> _apply(db, folder, rest, [name, ..applied])
+        Ok(False) -> _apply(db, folder, rest, applied)
+        Error(problem) -> Error(_after(applied, match problem.callback {
+          Some(message) -> message
+          None -> match problem.database {
+            Some(cause) -> "Migration " + name + " failed: " + cause.message
+            None -> "Migration " + name + " failed"
+          }
+        }))
+      }
+    }
+  }
+}
+
+// Say what did go in before a failure, so the next step is clear.
+_after(applied: List(String), message: String) -> String {
+  match applied {
+    [] -> message
+    _ -> message + " Applied before it: " + string.join(
+      list.reverse(applied),
+      ", "
+    ) + "."
+  }
+}
+
+/// Return each local migration and whether the database recorded it.
+status(settings: Settings) -> Result(List(#(String, Bool)), String) {
+  status_from(settings, "priv/migrations")
+}
+
+/// `status` with migrations from another folder.
+status_from(settings: Settings, folder: String) -> Result(
+  List(#(String, Bool)),
+  String
+) {
+  let names = migrations_in(folder)?
+  let exists = result.map_error(file.exists(settings.database), fn(_) {
+    "Could not check " + settings.database
+  })?
+  let applied = match exists {
+    False -> Ok([])
+    True -> _applied(settings)
+  }?
+  Ok(list.map(names, fn(name) { #(name, list.contains(applied, name)) }))
+}
+
+/// The application's migration files, in the order they apply.
+migration_files() -> Result(List(String), String) {
+  migrations_in("priv/migrations")
+}
+
+/// The up migrations in a folder, in the order of their numbers.
+migrations_in(folder: String) -> Result(List(String), String) {
+  let names = result.map_error(file.list_directory(folder), fn(_) {
+    "Could not read " + folder
+  })?
+  let names = list.filter(names, fn(name) {
+    string.ends_with(name, ".sql") && !string.ends_with(name, ".down.sql")
+  })
+  Ok(list.sort_by(names, fn(left, right) {
+    int.compare(_sequence(left), _sequence(right))
+  }))
+}
+
+_applied(settings: Settings) -> Result(List(String), String) {
+  let defaults = sqliter.defaults()
+  let options = sqliter.Options(
+    sqliter.Mode.ReadOnly,
+    defaults.busy_timeout_ms,
+    defaults.foreign_keys
+  )
+  let applied = sqliter.with_connection(
+    sqliter.File(settings.database),
+    options,
+    fn(db) {
+      let history = sqliter.query_optional(
+        db,
+        "SELECT name FROM sqlite_master WHERE name = 'hotspur_migrations' AND type = 'table'",
+        value.none()
+      )?
+      match history {
+        None -> Ok([])
+        Some(_) -> sqliter.query_as(
+          db,
+          "SELECT name FROM hotspur_migrations",
+          value.none(),
+          fn(record) { row.text(record, 0) }
+        )
+      }
+    }
+  )
+  result.map_error(applied, fn(_) {
+    "Could not read migration history from " + settings.database
+  })
+}
+
+/// Reverse the newest migrations and return their names, newest first. Every
+/// down file is read before the database changes, and every reversal
+/// commits together: one that fails leaves the database as it was.
+rollback(settings: Settings, steps: Int) -> Result(List(String), String) {
+  rollback_from(settings, "priv/migrations", steps)
+}
+
+/// `rollback` with migrations from another folder.
+rollback_from(settings: Settings, folder: String, steps: Int) -> Result(
+  List(String),
+  String
+) {
+  _existing_database(settings, fn(db) {
+    let outcome = sqliter.transaction(
+      db,
+      sqliter.TransactionMode.Immediate,
+      fn(tx) {
+        let names = result.map_error(
+          sqliter.query_as(
+            tx,
+            "SELECT name FROM hotspur_migrations ORDER BY rowid DESC LIMIT ?",
+            value.Positional([value.Integer(steps)]),
+            fn(record) { row.text(record, 0) }
+          ),
+          fn(_) { "Could not read migration history. Run hotspur db migrate first." }
+        )?
+        let reversals = _read_reversals(folder, names)?
+        _reverse(tx, reversals)?
+        Ok(names)
+      }
+    )
+    match outcome {
+      Ok(names) -> Ok(names)
+      Error(problem) -> match problem.callback {
+        Some(message) -> Error(message)
+        None -> Error("Could not complete migration rollback")
+      }
+    }
+  })
+}
+
+/// Run the development seed only when explicitly asked.
+seed(settings: Settings) -> Result(Nil, String) {
+  let sql = result.map_error(file.read("priv/seeds.sql"), fn(_) {
+    "Could not read priv/seeds.sql"
+  })?
+  let has_statements = list.any(string.split(sql, "\n"), fn(line) {
+    let line = string.trim(line)
+    line != "" && !string.starts_with(line, "--")
+  })
+  match has_statements {
+    False -> Ok(Nil)
+    True -> {
+      _existing_database(settings, fn(db) {
+        let _ = result.map_error(
+          sqliter.transaction(db, sqliter.TransactionMode.Immediate, fn(tx) {
+            sqliter.execute_script(tx, sql)
+          }),
+          fn(problem) {
+            match problem.callback {
+              Some(failed) -> "Could not apply priv/seeds.sql: " + failed.cause.message + ". Nothing from it was applied."
+              None -> "Could not apply priv/seeds.sql"
+            }
+          }
+        )?
+        Ok(Nil)
+      })
+    }
+  }
+}
+
+_existing_database(
+  settings: Settings,
+  work: fn(sqliter.Connection) -> Result(a, String)
+) -> Result(a, String) {
+  let defaults = sqliter.defaults()
+  let options = sqliter.Options(
+    sqliter.Mode.ReadWrite,
+    defaults.busy_timeout_ms,
+    defaults.foreign_keys
+  )
+  match sqliter.with_connection(sqliter.File(settings.database), options, work) {
+    Ok(found) -> Ok(found)
+    Error(problem) -> match problem.callback {
+      Some(message) -> Error(message)
+      None -> Error(
+        "Could not open " + settings.database + ". Run hotspur db migrate first."
+      )
+    }
+  }
+}
+
+_read_reversals(folder: String, names: List(String)) -> Result(
+  List(#(String, String)),
+  String
+) {
+  match names {
+    [] -> Ok([])
+    [name, ..rest] -> {
+      let path = folder + "/" + string.drop_end(name, 4) + ".down.sql"
+      let sql = result.map_error(file.read(path), fn(_) {
+        "Could not read " + path + ". Nothing was reversed."
+      })?
+      let rest = _read_reversals(folder, rest)?
+      Ok([#(name, sql), ..rest])
+    }
+  }
+}
+
+_reverse(tx: sqliter.Session, reversals: List(#(String, String))) -> Result(
+  Nil,
+  String
+) {
+  match reversals {
+    [] -> Ok(Nil)
+    [#(name, sql), ..rest] -> {
+      let _ = result.map_error(sqliter.execute_script(tx, sql), fn(problem) {
+        "Could not reverse " + name + ": " + problem.cause.message + ". Nothing was reversed."
+      })?
+      let _ = result.map_error(
+        sqliter.execute(
+          tx,
+          "DELETE FROM hotspur_migrations WHERE name = ?",
+          value.Positional([value.Text(name)])
+        ),
+        fn(problem) { "Could not update migration history: " + problem.message }
+      )?
+      _reverse(tx, rest)
+    }
+  }
+}
+
+/// Escape text before embedding it inside an HTML element.
+escape_html(text: String) -> String {
+  text
+  |> string.replace("&", "&amp;")
+  |> string.replace("<", "&lt;")
+  |> string.replace(">", "&gt;")
+  |> string.replace("\"", "&quot;")
+  |> string.replace("'", "&#39;")
+}
+
+_sequence(name: String) -> Int {
+  match string.split(name, "_") {
+    [number, ..] -> match int.parse(number) {
+      Ok(value) -> value
+      Error(_) -> 0
+    }
+    [] -> 0
+  }
+}

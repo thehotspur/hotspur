@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module form_test
+
+import hotspur
+import hotspur/form
+import pooka/http
+import pooka/string
+
+test "named route parameters decode values and reject invalid escapes" {
+  let routes = [hotspur.get_named("/posts/:slug", fn(_, params) {
+    match params.get("slug") {
+      Some(slug) -> http.text(200, slug)
+      None -> http.text(404, "Missing slug")
+    }
+  })]
+  let request = http.default_request()
+  let good = hotspur.dispatch(
+    routes,
+    hotspur.Environment.Test,
+    request.with_path("/posts/old%2Doak")
+  )
+  let bad = hotspur.dispatch(
+    routes,
+    hotspur.Environment.Test,
+    request.with_path("/posts/%ZZ")
+  )
+  assert good.text() == Ok("old-oak")
+  assert bad.status == 400
+}
+
+test "duplicate form fields stay invalid and submitted fields survive validation" {
+  let request = http.default_request()
+    .with_header("content-type", "application/x-www-form-urlencoded")
+    .with_body(<<"title=first&title=second&summary=old+oak":utf8>>)
+  let assert Ok(fields) = form.read(request)
+  let result: Result(String, form.Invalid) = form.validate(fields, fn(data) {
+    match data.get("title") {
+      "" -> Error([#("title", "Enter one title")])
+      title -> Ok(title)
+    }
+  })
+  let assert Error(invalid) = result
+  assert invalid.fields.get("summary") == "old oak"
+  assert invalid.errors == [#("title", "Enter one title")]
+  assert !form.allowed(request, fields)
+}
+
+test "form submission checks the payload and token before calling the action" {
+  let request = http.default_request()
+  let action = fn(_) { http.text(200, "Saved") }
+  assert form.submit(request, action).status == 415
+  let urlencoded = request.with_header(
+    "content-type",
+    "application/x-www-form-urlencoded"
+  )
+  assert form.submit_with_limit(
+    urlencoded.with_body(<<"title=long":utf8>>),
+    4,
+    action
+  ).status == 413
+  assert form.submit(urlencoded.with_body(<<"title=%ZZ":utf8>>), action).status == 400
+  assert form.submit(urlencoded.with_body(<<"title=oak":utf8>>), action).status == 403
+
+  let token = form.token(request)
+  let submitted = urlencoded
+    .with_header("cookie", "csrf=" + token)
+    .with_body(<<"title=oak&_csrf=":utf8, token:utf8>>)
+  assert form.submit(submitted, action).status == 200
+  assert form.submit(
+    submitted.with_header("origin", "https://elsewhere.example"),
+    action
+  ).status == 403
+}
+
+test "write protection guards only its configured route prefix" {
+  let routes = [
+    hotspur.post("/editor/posts", fn(request) {
+      form.submit(request, fn(fields) { http.text(200, fields.get("title")) })
+    }),
+    hotspur.post("/editor/postshelf", fn(_) { http.text(200, "Public") })
+  ]
+  let layer = form.ProtectWrites(["/editor/posts"], 1024)
+  let handler = hotspur.handler(
+    hotspur.Application(routes, [layer], [], hotspur.Environment.Test, False)
+  )
+  let request = http.default_request().with_method(http.Post())
+    .with_header("content-type", "application/x-www-form-urlencoded")
+  let editor = request.with_path("/editor/posts")
+  let missing_token = editor.with_body(<<"title=Oak":utf8>>)
+  assert handler(missing_token).status == 403
+  assert handler(request.with_path("/editor/postshelf")).status == 200
+  let token = form.token(editor)
+  let signed = editor.with_header("cookie", "csrf=" + token)
+    .with_body(<<"title=Oak&_csrf=":utf8, token:utf8>>)
+  assert handler(signed).text() == Ok("Oak")
+}
+
+test "a new visitor's token is the same throughout one request, and new for the next" {
+  let seen = fn(request) {
+    let first = form.token(request)
+    let second = form.token(request)
+    http.text(200, first + " " + second)
+  }
+  let handle = hotspur.handler(
+    hotspur.Application(
+      [hotspur.get("/", seen)],
+      [],
+      [],
+      hotspur.Environment.Test,
+      False
+    )
+  )
+  let assert Ok(one) = handle(http.default_request()).text()
+  let assert Ok(two) = handle(http.default_request()).text()
+  let assert [a, b] = string.split(one, " ")
+  let assert [c, _] = string.split(two, " ")
+  assert a == b
+  assert a != c
+}
