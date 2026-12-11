@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// How `hotspur install` mounts a spur: it wraps the app's
+//// `server.Application(...)` in `NAME.mount(...)` and imports `NAME`.
+////
+//// The edits are made on the text of `application.pooka`, so they keep
+//// everything else in the file as it was. Parentheses are matched outside
+//// strings, and a spur that is already mounted is left alone.
+
+module mounting
+
+import pooka/list
+import pooka/order
+import pooka/string
+
+/// `source` with the spur `name` mounted: `Ok(Some(new))`, or `Ok(None)` if
+/// `name.mount(` is already there. An error says why the file could not
+/// be changed, so the caller can show how to do it by hand.
+mount(source: String, name: String) -> Result(Option(String), String) {
+  match string.contains(source, name + ".mount(") {
+    True -> Ok(None)
+    False -> {
+      let wrapped = wrap(source, name)?
+      Ok(Some(with_import(wrapped, name)))
+    }
+  }
+}
+
+/// `source` with the admin panel mounted: `app.Ready(APP)` becomes
+/// `app.SQLite(fn(db) { backoffice.mount(APP, admin_panel.panel(db)) })`,
+/// whatever `APP` is, and `backoffice` and `PACKAGE/admin_panel` are
+/// imported. `Ok(None)` if the panel is mounted already.
+mount_admin(source: String, package: String) -> Result(Option(String), String) {
+  match string.contains(source, "backoffice.mount(") {
+    True -> Ok(None)
+    False -> match string.split_once(source, "app.Ready(") {
+      None -> Error("there is no app.Ready(...) to mount it in")
+      Some(#(before, after)) -> match _closing(
+        string.graphemes(after),
+        0,
+        1,
+        False,
+        False
+      ) {
+        None -> Error("the app.Ready(...) call is not closed")
+        Some(at) -> {
+          let inner = string.trim(string.grapheme_slice(after, 0, at))
+          let rest = string.drop_start(after, at + 1)
+          let mounted = before + "// The admin panel at /admin, on when ADMIN_PASSWORD is set.\n  app.SQLite(fn(db) {\n    backoffice.mount(\n      " + inner + ",\n      admin_panel.panel(db)\n    )\n  })" + rest
+          Ok(
+            Some(
+              with_import(
+                with_import(mounted, "backoffice"),
+                package + "/admin_panel"
+              )
+            )
+          )
+        }
+      }
+    }
+  }
+}
+
+/// Wrap the first `QUALIFIER.Application(...)` call in `name.mount(...)`.
+wrap(source: String, name: String) -> Result(String, String) {
+  match string.split_once(source, ".Application(") {
+    None -> Error("there is no Application(...) to mount it on")
+    Some(#(before, after)) -> {
+      let qualifier = _trailing_identifier(before)
+      match qualifier {
+        "" -> Error("there is no Application(...) to mount it on")
+        _ -> match _closing(string.graphemes(after), 0, 1, False, False) {
+          None -> Error("the Application(...) call is not closed")
+          Some(at) -> {
+            let start = string.drop_end(before, string.length(qualifier))
+            let arguments = string.grapheme_slice(after, 0, at)
+            let rest = string.drop_start(after, at + 1)
+            Ok(
+              start + name + ".mount(" + qualifier + ".Application(" + arguments + "))" + rest
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+/// `source` with `import imported` among its imports, in alphabetical order.
+/// Unchanged if the import is there.
+with_import(source: String, imported: String) -> String {
+  let line = "import " + imported
+  let lines = string.split(source, "\n")
+  match list.contains(lines, line) {
+    True -> source
+    False -> {
+      let imports = list.filter(lines, fn(found) {
+        string.starts_with(found, "import ")
+      })
+      let placed = match imports {
+        [] -> _after_module(lines, line)
+        _ -> {
+          let later = list.find(imports, fn(found) {
+            string.compare(found, line) == order.Order.Greater
+          })
+          match later {
+            Some(found) -> _insert_before(lines, found, line)
+            None -> {
+              let assert Some(last) = list.last(imports)
+              _insert_after(lines, last, line)
+            }
+          }
+        }
+      }
+      string.join(placed, "\n")
+    }
+  }
+}
+
+// The identifier that ends `text`, such as `server` in `app.Ready(server`.
+_trailing_identifier(text: String) -> String {
+  string.graphemes(text)
+  |> list.reverse
+  |> list.take_while(_identifier_character)
+  |> list.reverse
+  |> string.join("")
+}
+
+_identifier_character(character: String) -> Bool {
+  match string.to_list(character) {
+    [c] -> c == 95 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122
+    _ -> False
+  }
+}
+
+// The index of the parenthesis that closes an opening one, counting nested
+// parentheses outside strings.
+_closing(
+  characters: List(String),
+  index: Int,
+  depth: Int,
+  quoted: Bool,
+  escaped: Bool
+) -> Option(Int) {
+  match characters {
+    [] -> None
+    [character, ..rest] -> match #(quoted, escaped, character) {
+      #(True, True, _) -> _closing(rest, index + 1, depth, True, False)
+      #(True, False, "\\") -> _closing(rest, index + 1, depth, True, True)
+      #(True, False, "\"") -> _closing(rest, index + 1, depth, False, False)
+      #(True, False, _) -> _closing(rest, index + 1, depth, True, False)
+      #(False, _, "\"") -> _closing(rest, index + 1, depth, True, False)
+      #(False, _, "(") -> _closing(rest, index + 1, depth + 1, False, False)
+      #(False, _, ")") -> match depth {
+        1 -> Some(index)
+        _ -> _closing(rest, index + 1, depth - 1, False, False)
+      }
+      _ -> _closing(rest, index + 1, depth, False, False)
+    }
+  }
+}
+
+_insert_before(lines: List(String), found: String, line: String) -> List(String) {
+  let #(before, after) = _split_at_first(lines, found)
+  list.flatten([before, [line], after])
+}
+
+_insert_after(lines: List(String), found: String, line: String) -> List(String) {
+  let #(before, after) = _split_at_first(lines, found)
+  match after {
+    [first, ..rest] -> list.flatten([before, [first, line], rest])
+    [] -> list.append(lines, line)
+  }
+}
+
+_split_at_first(lines: List(String), found: String) -> #(
+  List(String),
+  List(String)
+) {
+  let before = list.take_while(lines, fn(line) { line != found })
+  #(before, list.drop(lines, list.length(before)))
+}
+
+// With no imports yet, the import goes after the module line and a blank.
+_after_module(lines: List(String), line: String) -> List(String) {
+  let before = list.take_while(lines, fn(found) {
+    !string.starts_with(found, "module ")
+  })
+  match list.drop(lines, list.length(before)) {
+    [header, ..rest] -> list.flatten([before, [header, "", line], rest])
+    [] -> [line, "", ..lines]
+  }
+}

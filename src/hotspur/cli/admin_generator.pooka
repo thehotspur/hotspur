@@ -12,10 +12,12 @@
 
 module admin_generator
 
+import hotspur/cli/mounting
 import hotspur/config
 import hotspur/development
 import pooka/file
 import pooka/list
+import pooka/process
 import pooka/result
 import pooka/string
 import sqliter
@@ -190,7 +192,9 @@ _password() -> Result(Option(String), String) {
   }
 }
 
-// Mount the panel when application.pooka still has the starter's shape.
+// Mount the panel in application.pooka: its app.Ready(...) becomes an
+// app.SQLite(...) that wraps the app in backoffice.mount. A file without
+// app.Ready gets instructions instead.
 _mount(name: String) -> Result(List(String), String) {
   let path = "src/" + name + "/application.pooka"
   let by_hand = [
@@ -200,33 +204,16 @@ _mount(name: String) -> Result(List(String), String) {
   ]
   match file.read(path) {
     Error(_) -> Ok(by_hand)
-    Ok(source) -> {
-      let opening = "  app.Ready(server.Application("
-      match string.split(source, opening) {
-        [before, after] -> match string.split_once(after, "\n") {
-          Some(#(rest, tail)) if string.ends_with(rest, ")") -> {
-            // `rest` is the arguments and closing parentheses of the call.
-            let call = "server.Application(" + string.drop_end(rest, 1)
-            let mounted = "  // The admin panel at /admin, on when ADMIN_PASSWORD is set.\n  app.SQLite(fn(db) {\n    backoffice.mount(\n      " + call + ",\n      admin_panel.panel(db)\n    )\n  })"
-            let updated = string.replace(
-              before,
-              "import hotspur/app\n",
-              "import backoffice\nimport hotspur/app\n"
-            ) + mounted + "\n" + tail
-            let updated = string.replace(
-              updated,
-              "import " + name + "/routes\n",
-              "import " + name + "/admin_panel\nimport " + name + "/routes\n"
-            )
-            let _ = _write(path, updated)?
-            Ok([
-              "Mounted the panel in " + path + ". The app now opens the development database: run hotspur db migrate first if it does not exist."
-            ])
-          }
-          _ -> Ok(by_hand)
-        }
-        _ -> Ok(by_hand)
+    Ok(source) -> match mounting.mount_admin(source, name) {
+      Ok(Some(updated)) -> {
+        let _ = _write(path, updated)?
+        let _ = process.run("pooka", ["format", path])
+        Ok([
+          "Mounted the panel in " + path + ". The app now opens the development database: run hotspur db migrate first if it does not exist."
+        ])
       }
+      Ok(None) -> Ok(["The panel is already mounted in " + path + "."])
+      Error(_) -> Ok(by_hand)
     }
   }
 }

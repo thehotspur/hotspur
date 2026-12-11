@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module mounting_test
+
+import hotspur/cli/mounting
+import hotspur/cli/project
+import pooka/list
+import pooka/string
+
+// The application.pooka `hotspur new` writes.
+_generated(api: Bool) -> String {
+  let assert Some(#(_, source)) = list.find(
+    project.files("shop", api, None),
+    fn(entry) { entry.0 == "src/shop/application.pooka" }
+  )
+  source
+}
+
+test "a new app's application is mounted and imports the spur" {
+  let source = _generated(False)
+  let assert Ok(Some(mounted)) = mounting.mount(source, "backstage")
+  let expected = source
+  |> string.replace(
+    "import hotspur as server\n",
+    "import backstage\nimport hotspur as server\n"
+  )
+  |> string.replace(
+    "app.Ready(server.Application(routes.all(), [shared], [], environment, True))",
+    "app.Ready(backstage.mount(server.Application(routes.all(), [shared], [], environment, True)))"
+  )
+  assert mounted == expected
+  let api = _generated(True)
+  let assert Ok(Some(api_mounted)) = mounting.mount(api, "backstage")
+  assert string.contains(api_mounted, "backstage.mount(server.Application(")
+  assert string.contains(api_mounted, "\nimport backstage\n")
+}
+
+test "a second spur is mounted inside the first" {
+  let source = "module application\n\nimport hotspur as server\n\nconfigure() {\n  app.Ready(server.Application(routes.all(), [], [], environment, True))\n}\n"
+  let assert Ok(Some(once)) = mounting.mount(source, "backstage")
+  let assert Ok(Some(twice)) = mounting.mount(once, "blueprint")
+  assert string.contains(
+    twice,
+    "app.Ready(backstage.mount(blueprint.mount(server.Application(routes.all(), [], [], environment, True))))"
+  )
+  assert string.contains(
+    twice,
+    "import backstage\nimport blueprint\nimport hotspur as server\n"
+  )
+}
+
+test "a spur already mounted is left alone" {
+  let source = "import backstage\n\nx() { backstage.mount(server.Application([], [], [], e, True)) }\n"
+  assert mounting.mount(source, "backstage") == Ok(None)
+}
+
+test "parentheses inside strings do not end the call" {
+  let source = "import hotspur as server\n\nx() {\n  app.Ready(server.Application(f(\")\", \"(\\\")\"), [], [], e, True))\n}\n"
+  let assert Ok(Some(mounted)) = mounting.mount(source, "blackbox")
+  assert string.contains(
+    mounted,
+    "app.Ready(blackbox.mount(server.Application(f(\")\", \"(\\\")\"), [], [], e, True)))"
+  )
+}
+
+test "the call inside another mount is the one wrapped" {
+  let source = "import hotspur as server\n\nx() {\n  app.SQLite(fn(db) {\n    backoffice.mount(\n      server.Application(routes.all(), [], [], environment, True),\n      admin_panel.panel(db)\n    )\n  })\n}\n"
+  let assert Ok(Some(mounted)) = mounting.mount(source, "blackbox")
+  assert string.contains(
+    mounted,
+    "blackbox.mount(server.Application(routes.all(), [], [], environment, True)),\n      admin_panel.panel(db)"
+  )
+}
+
+test "files without an Application call are not changed" {
+  let assert Error(reason) = mounting.mount(
+    "module x\n\nimport hotspur\n",
+    "backstage"
+  )
+  assert string.contains(reason, "no Application")
+  let assert Error(open) = mounting.mount(
+    "x() { server.Application(a, (b }",
+    "backstage"
+  )
+  assert string.contains(open, "not closed")
+  let assert Error(_) = mounting.mount("x() { .Application(a) }", "backstage")
+}
+
+test "imports go in alphabetical order, once" {
+  let source = "module m\n\nimport alpha\nimport gamma\n\nx() {}\n"
+  assert mounting.with_import(source, "beta") == "module m\n\nimport alpha\nimport beta\nimport gamma\n\nx() {}\n"
+  assert mounting.with_import(source, "zeta") == "module m\n\nimport alpha\nimport gamma\nimport zeta\n\nx() {}\n"
+  assert mounting.with_import(source, "alpha") == source
+  assert mounting.with_import("module m\n\nx() {}\n", "beta") == "module m\n\nimport beta\n\nx() {}\n"
+}
+
+test "the admin panel wraps whatever app.Ready holds" {
+  let source = "module application\n\nimport backstage\nimport hotspur as server\nimport hotspur/app\nimport shop/routes\n\nconfigure(environment: server.Environment) -> app.Configuration {\n  app.Ready(\n    backstage.mount(\n      server.Application(routes.all(), [], [], environment, True)\n    )\n  )\n}\n"
+  let assert Ok(Some(mounted)) = mounting.mount_admin(source, "shop")
+  assert string.contains(
+    mounted,
+    "  // The admin panel at /admin, on when ADMIN_PASSWORD is set.\n  app.SQLite(fn(db) {\n    backoffice.mount(\n      backstage.mount(\n      server.Application(routes.all(), [], [], environment, True)\n    ),\n      admin_panel.panel(db)\n    )\n  })\n}\n"
+  )
+  assert !string.contains(mounted, "app.Ready")
+  assert string.contains(mounted, "import backoffice\nimport backstage\n")
+  assert string.contains(
+    mounted,
+    "import shop/admin_panel\nimport shop/routes\n"
+  )
+  assert mounting.mount_admin(mounted, "shop") == Ok(None)
+  let assert Error(_) = mounting.mount_admin("module m\n", "shop")
+}
+
+test "the admin panel mounts a new app exactly as before" {
+  let source = _generated(False)
+  let assert Ok(Some(mounted)) = mounting.mount_admin(source, "shop")
+  assert string.contains(
+    mounted,
+    "  app.SQLite(fn(db) {\n    backoffice.mount(\n      server.Application(routes.all(), [shared], [], environment, True),\n      admin_panel.panel(db)\n    )\n  })"
+  )
+}

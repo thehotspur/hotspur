@@ -68,10 +68,26 @@ page(words: List(String)) -> Option(Page) {
     )
     ["install"] -> Some(
       Page(
-        ["hotspur install PACKAGE[@VERSION] [OPTIONS]"],
-        "Add a Hex package to the app with pooka add. Options go to pooka add, such as --dev for a package used only by tests.",
-        [],
-        []
+        [
+          "hotspur install SPUR[@VERSION] [--path DIR]",
+          "hotspur install PACKAGE[@VERSION] [OPTIONS]"
+        ],
+        "Add a spur and mount it in src/APP/application.pooka, or add a Hex package with pooka add.",
+        [
+          Section(
+            "Options",
+            [
+              Entry(
+                "-p, --path DIR",
+                "Install the spur in DIR instead of one from the catalogue"
+              ),
+            ]
+          ),
+          Section("Example", [Entry("hotspur install backstage", "")]),
+        ],
+        [
+          "A spur already listed in [spurs] is only mounted, and one already mounted is left alone. A spur without an automatic mount, such as lively, shows how to use it. Options for a Hex package go to pooka add, such as --dev.",
+        ]
       )
     )
     ["setup"] -> Some(
@@ -326,7 +342,7 @@ page(words: List(String)) -> Option(Page) {
     ["add"] | ["add", "spur"] -> Some(
       Page(
         ["hotspur add spur NAME[@VERSION]", "hotspur add spur NAME --path DIR"],
-        "Add a spur to [spurs], sync [dependencies], copy its templates, and show how to use it.",
+        "Add a spur to [spurs], sync [dependencies], copy its templates, and show how to use it. hotspur install also mounts it.",
         [
           Section(
             "Options",
@@ -468,7 +484,10 @@ _overview() -> Page {
         [
           Entry("new NAME [--api]", "Create an HTML app, or a JSON API"),
           Entry("setup", "Fetch dependencies, prepare the database"),
-          Entry("install PACKAGE[@VERSION]", "Add a Hex package with pooka add"),
+          Entry(
+            "install NAME[@VERSION]",
+            "Add and mount a spur, or add a Hex package"
+          ),
           Entry("version", "Print the version and check for a newer one"),
         ]
       ),
@@ -521,7 +540,7 @@ _spur_commands() -> Section {
   Section(
     "Spurs",
     [
-      Entry("add spur NAME[@VERSION]", "Add a spur from the catalogue"),
+      Entry("add spur NAME[@VERSION]", "Add a spur without mounting it"),
       Entry("spurs sync", "Bring [dependencies] in line with [spurs]"),
       Entry("new spur NAME", "Create a spur"),
       Entry("publish spur [--dry-run]", "List this spur in the catalogue"),

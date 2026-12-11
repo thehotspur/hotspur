@@ -129,10 +129,7 @@ _run(args: List(String)) -> Nil {
     }
     ["publish", "spur"] -> _lines(spurs.publish(False))
     ["publish", "spur", "--dry-run"] -> _lines(spurs.publish(True))
-    ["install", package, ..options] -> _report(
-      commands.run_pooka(["add", package, ..options]),
-      "Installed " + package + "."
-    )
+    ["install", package, ..options] -> _install(package, options)
     ["admin", "install"] -> match admin_generator.install() {
       Ok(lines) -> list.each(lines, io.println)
       Error(message) -> _fail(message)
@@ -171,6 +168,37 @@ _run(args: List(String)) -> Nil {
       action
     ) -> _database(action, options)
     _ -> _new(args)
+  }
+}
+
+// A spur is added and mounted; anything else is a Hex package for pooka add.
+_install(package: String, options: List(String)) -> Nil {
+  let name = match string.split_once(package, "@") {
+    Some(#(found, _)) -> found
+    None -> package
+  }
+  let local = match options {
+    ["--path", directory] | ["-p", directory] -> Some(directory)
+    _ -> None
+  }
+  match local != None || spurs.known(name) {
+    True -> match spurs.install(package, local) {
+      Ok(done) -> {
+        list.each(done.lines, io.println)
+        match done.next {
+          [] -> Nil
+          words -> {
+            io.println("Running hotspur " + string.join(words, " ") + ".")
+            _run(words)
+          }
+        }
+      }
+      Error(message) -> _fail(message)
+    }
+    False -> _report(
+      commands.run_pooka(["add", package, ..options]),
+      "Installed " + package + "."
+    )
   }
 }
 

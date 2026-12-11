@@ -139,7 +139,36 @@ test "a spur's own manifest names it and its Hotspur versions" {
   )
   assert found.name == "admin"
   assert string.contains(found.usage, "admin.mount")
+  assert found.install == ""
   let assert Error(_) = spurs.read_manifest("name = \"admin\"\n")
+}
+
+test "a spur says how hotspur install mounts it" {
+  let assert Ok(mounted) = spurs.read_manifest(
+    "name = \"tools\"\nhotspur = \">= 0.2.0\"\ninstall = \"mount\"\n"
+  )
+  assert mounted.install == "mount"
+  let assert Ok(generated) = spurs.read_manifest(
+    "name = \"panel\"\nhotspur = \">= 0.2.0\"\ninstall = \"hotspur admin install\"\n"
+  )
+  assert generated.install == "hotspur admin install"
+}
+
+test "a new spur can be installed by mounting it" {
+  let name = "spur_install_probe"
+  let _ = file.delete_all(name)
+  let assert Ok(Nil) = spurs.new_spur(name, "\">= 0.2.0 and < 0.3.0\"")
+  let assert Ok(text) = file.read(name + "/spur.toml")
+  let assert Ok(about) = spurs.read_manifest(text)
+  assert about.install == "mount"
+  assert about.hotspur == ">= 0.2.0 and < 0.3.0"
+  let assert Ok(source) = file.read(name + "/src/" + name + ".pooka")
+  assert string.contains(
+    source,
+    "mount(application: app.Application) -> app.Application {"
+  )
+  assert string.contains(source, "application.with_routes(")
+  let assert Ok(Nil) = file.delete_all(name)
 }
 
 test "templates are copied without replacing the app's files" {

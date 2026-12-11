@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module tools_test
+
+import hotspur as app
+import hotspur/tools.{Tool}
+import pooka/http
+import pooka/list
+import pooka/otp
+
+test "tools are listed in the order they were registered" {
+  tools.register(Tool("/t1/a", "a", "First", "One"))
+  tools.register(Tool("/t1/b", "b", "Second", "Two"))
+  let mine = list.filter(tools.registered(), fn(tool: Tool) {
+    tool.path == "/t1/a" || tool.path == "/t1/b"
+  })
+  assert list.map(mine, fn(tool: Tool) { tool.title }) == ["First", "Second"]
+  tools.forget("/t1/a")
+  tools.forget("/t1/b")
+  assert tools.find("/t1/a") == None
+}
+
+test "registering a path again replaces its tool in place" {
+  tools.register(Tool("/t2/a", "a", "Old", "Before"))
+  tools.register(Tool("/t2/b", "b", "Other", "Kept"))
+  tools.register(Tool("/t2/a", "A", "New", "After"))
+  let mine = list.filter(tools.registered(), fn(tool: Tool) {
+    tool.path == "/t2/a" || tool.path == "/t2/b"
+  })
+  assert list.map(mine, fn(tool: Tool) { tool.title }) == ["New", "Other"]
+  let assert Some(found) = tools.find("/t2/a")
+  assert found.detail == "After"
+  tools.forget("/t2/a")
+  tools.forget("/t2/b")
+}
+
+test "every process sees the registered tools" {
+  tools.register(Tool("/t3", "c", "Shared", "Everywhere"))
+  let seen: otp.Subject(Option(Tool)) = otp.new_subject()
+  let _ = otp.spawn(fn() { otp.send(seen, tools.find("/t3")) })
+  let assert Some(Some(found)) = otp.receive(seen, 1000)
+  assert found.title == "Shared"
+  tools.forget("/t3")
+}
+
+test "with_routes and with_middleware keep the rest of the app" {
+  let home = app.get("/", fn(_request) { http.text(200, "Home") })
+  let about = app.get("/about", fn(_request) { http.text(200, "About") })
+  let html = app.Application([home], [], [], app.Environment.Test, True)
+  let wider = html.with_routes([home, about])
+  assert wider.routes == [home, about]
+  assert wider.html_errors()
+  assert wider.welcome_page
+  assert wider.environment == app.Environment.Test
+  let api = app.Application([home], [], [], app.Environment.Test, False).as_api()
+  assert !api.with_routes([home, about]).html_errors()
+  assert !api.with_middleware([]).html_errors()
+  assert html.with_middleware([]).html_errors()
+}
+
+test "the dashboard's path is known once it is set" {
+  tools.set_dashboard("/dev")
+  assert tools.dashboard() == Some("/dev")
+  let seen: otp.Subject(Option(String)) = otp.new_subject()
+  let _ = otp.spawn(fn() { otp.send(seen, tools.dashboard()) })
+  assert otp.receive(seen, 1000) == Some(Some("/dev"))
+}

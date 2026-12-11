@@ -437,6 +437,33 @@ class Application(
     _ApiApplication(routes, middleware, workers, environment, welcome_page)
   }
 
+  /// The same app with other routes. An API app stays an API app, which is
+  /// what a spur's `mount` needs when it adds its pages.
+  ///
+  /// ```pooka
+  /// module main
+  ///
+  /// import hotspur as app
+  /// import pooka/http
+  ///
+  /// main() {
+  ///   let home = app.get("/", fn(_request) { http.text(200, "Home") })
+  ///   let about = app.get("/about", fn(_request) { http.text(200, "About") })
+  ///   let application = app.Application([home], [], [], app.Environment.Test, False).as_api()
+  ///   let wider = application.with_routes([home, about])
+  ///   assert wider.routes == [home, about]
+  ///   assert !wider.html_errors()
+  /// }
+  /// ```
+  with_routes(routes: List(Route)) -> Application {
+    Application(routes, middleware, workers, environment, welcome_page)
+  }
+
+  /// The same app with other middleware, kept an API app if it was one.
+  with_middleware(middleware: List(Middleware)) -> Application {
+    Application(routes, middleware, workers, environment, welcome_page)
+  }
+
   html_errors() -> Bool {
     True
   }
@@ -451,6 +478,14 @@ class _ApiApplication is Application {
     welcome_page: Bool
   ) {
     super.new(routes, middleware, workers, environment, welcome_page)
+  }
+
+  with_routes(routes: List(Route)) -> Application {
+    _ApiApplication(routes, middleware, workers, environment, welcome_page)
+  }
+
+  with_middleware(middleware: List(Middleware)) -> Application {
+    _ApiApplication(routes, middleware, workers, environment, welcome_page)
   }
 
   html_errors() -> Bool {

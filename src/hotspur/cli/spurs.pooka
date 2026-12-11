@@ -23,6 +23,7 @@
 
 module spurs
 
+import hotspur/cli/mounting
 import pooka/file
 import pooka/http
 import pooka/httpc
@@ -440,8 +441,16 @@ sync() -> Result(List(String), String) {
 // --- a spur's own files ---------------------------------------------------------
 
 /// A spur's `spur.toml`: its name, the Hotspur versions it supports, its
-/// kind, and how to use it.
-class Manifest(name: String, hotspur: String, kind: String, usage: String)
+/// kind, how to use it, and how `hotspur install` mounts it: `"mount"` to
+/// wrap the app in `NAME.mount(...)`, a `hotspur` command such as
+/// `"hotspur admin install"` to run, or nothing, to show `usage`.
+class Manifest(
+  name: String,
+  hotspur: String,
+  kind: String,
+  usage: String,
+  install: String
+)
 
 /// Read a spur's `spur.toml`.
 read_manifest(text: String) -> Result(Manifest, String) {
@@ -456,7 +465,8 @@ read_manifest(text: String) -> Result(Manifest, String) {
       name,
       range,
       option_or(_text(parsed, "kind"), "runtime"),
-      option_or(_text(parsed, "usage"), "")
+      option_or(_text(parsed, "usage"), ""),
+      option_or(_text(parsed, "install"), "")
     ))
     _ -> Error("spur.toml needs a name and the Hotspur versions it supports")
   }
@@ -609,10 +619,124 @@ _walk(root: String, prefix: String) -> List(String) {
 
 // --- the commands ---------------------------------------------------------------
 
-/// `hotspur add spur NAME[@VERSION]`, or with `path` a spur in a local
-/// directory: list it in `[spurs]`, sync `[dependencies]`, download it,
-/// copy its templates into the app, and say how to use it.
+/// `hotspur add spur NAME[@VERSION]` (or with a local `--path`): list it
+/// in `[spurs]`, sync `[dependencies]`, download it, copy its templates and
+/// say how to use it.
 add(spec: String, local: Option(String)) -> Result(List(String), String) {
+  let #(lines, about) = _add(spec, local)?
+  Ok(list.concat(lines, _usage_lines(about)))
+}
+
+/// Whether `name` is a spur this app can install: listed in its `[spurs]`,
+/// or in the catalogue.
+known(name: String) -> Bool {
+  let listed = match file.read("pooka.toml") {
+    Ok(manifest) -> match declared(manifest) {
+      Ok(found) -> list.any(found, fn(spur: Spur) { spur.name == name })
+      Error(_) -> False
+    }
+    Error(_) -> False
+  }
+  listed || match load_catalogue() {
+    Ok(catalogue) -> list.any(catalogue, fn(entry: Entry) {
+      entry.name == name
+    })
+    Error(_) -> False
+  }
+}
+
+/// What `hotspur install` did, and the `hotspur` command to run next when
+/// a spur is installed by one of Hotspur's own generators.
+class Installed(lines: List(String), next: List(String))
+
+/// `hotspur install NAME[@VERSION]` for a spur: add it if the app does not
+/// list it yet, then mount it as its `spur.toml` says.
+install(spec: String, local: Option(String)) -> Result(Installed, String) {
+  let name = _spec_name(spec)
+  let listed = match file.read("pooka.toml") {
+    Ok(manifest) -> match declared(manifest) {
+      Ok(found) -> list.find(found, fn(spur: Spur) { spur.name == name })
+      Error(_) -> None
+    }
+    Error(_) -> None
+  }
+  let #(added, about) = match #(listed, local) {
+    #(Some(spur), None) -> {
+      let directory = match spur.source {
+        Local(found) -> found
+        _ -> {
+          let _ = _run("pooka", ["deps", "download"], ".")?
+          _package_directory(name)
+        }
+      }
+      let about = _manifest_in(name, directory)?
+      Ok(#([name + " is already listed in [spurs]."], about))
+    }
+    _ -> _add(spec, local)
+  }?
+  match about.install {
+    "mount" -> {
+      let file_name = path.join(["src", _package(), "application.pooka"])
+      match file.read(file_name) {
+        Error(_) -> Ok(
+          Installed(
+            list.flatten([
+              added,
+              ["There is no " + file_name + " to mount it in."],
+              _usage_lines(about),
+            ]),
+            []
+          )
+        )
+        Ok(source) -> match mounting.mount(source, name) {
+          Ok(None) -> Ok(
+            Installed(
+              list.append(
+                added,
+                name + " is already mounted in " + file_name + "."
+              ),
+              []
+            )
+          )
+          Ok(Some(changed)) -> {
+            let _ = match file.write(file_name, changed) {
+              Ok(Nil) -> Ok(Nil)
+              Error(_) -> Error("Could not write " + file_name)
+            }?
+            let _ = _run("pooka", ["format", file_name], ".")
+            Ok(
+              Installed(
+                list.append(added, "Mounted " + name + " in " + file_name + "."),
+                []
+              )
+            )
+          }
+          Error(reason) -> Ok(
+            Installed(
+              list.flatten([
+                added,
+                [
+                  "Could not mount " + name + " in " + file_name + ": " + reason + "."
+                ],
+                _usage_lines(about),
+              ]),
+              []
+            )
+          )
+        }
+      }
+    }
+    command -> match string.split(string.trim(command), " ") {
+      ["hotspur", ..words] if words != [] -> Ok(Installed(added, words))
+      _ -> Ok(Installed(list.concat(added, _usage_lines(about)), []))
+    }
+  }
+}
+
+_add(spec: String, local: Option(String)) -> Result(
+  #(List(String), Manifest),
+  String
+) {
   let #(name, wanted) = match string.split_once(spec, "@") {
     Some(#(found, version)) -> #(found, Some(version))
     None -> #(spec, None)
@@ -646,25 +770,53 @@ add(spec: String, local: Option(String)) -> Result(List(String), String) {
     Some(found) -> found
     None -> _package_directory(name)
   }
-  let about = match file.read(path.join([directory, "spur.toml"])) {
+  let about = _manifest_in(name, directory)?
+  let copied = copy_templates(path.join([directory, "templates"]), ".")
+  Ok(#(
+    list.flatten([
+      ["Added " + name + " to [spurs] and [dependencies]."],
+      list.map(copied, fn(relative) { "Copied " + relative }),
+      match about.kind {
+        "development" -> [
+          "It is a development spur: it runs only in development."
+        ]
+        _ -> []
+      },
+    ]),
+    about
+  ))
+}
+
+_manifest_in(name: String, directory: String) -> Result(Manifest, String) {
+  match file.read(path.join([directory, "spur.toml"])) {
     Ok(text) -> read_manifest(text)
     Error(_) -> Error(name + " has no spur.toml, so it is not a spur")
-  }?
-  let copied = copy_templates(path.join([directory, "templates"]), ".")
-  Ok(list.flatten([
-    ["Added " + name + " to [spurs] and [dependencies]."],
-    list.map(copied, fn(relative) { "Copied " + relative }),
-    match about.kind {
-      "development" -> [
-        "It is a development spur: mount it only in development."
-      ]
-      _ -> []
-    },
-    match string.trim(about.usage) {
-      "" -> []
-      usage -> ["Use it like this:", "", usage]
-    },
-  ]))
+  }
+}
+
+_usage_lines(about: Manifest) -> List(String) {
+  match string.trim(about.usage) {
+    "" -> []
+    usage -> ["Use it like this:", "", usage]
+  }
+}
+
+_spec_name(spec: String) -> String {
+  match string.split_once(spec, "@") {
+    Some(#(found, _)) -> found
+    None -> spec
+  }
+}
+
+// The app's package name, from pooka.toml.
+_package() -> String {
+  match file.read("pooka.toml") {
+    Ok(text) -> match tome.parse(text) {
+      Ok(found) -> option_or(_text(found, "name"), "app")
+      Error(_) -> "app"
+    }
+    Error(_) -> "app"
+  }
 }
 
 /// `hotspur new spur NAME`: a spur project in a new directory, with a
@@ -686,15 +838,15 @@ new_spur(name: String, hotspur: String) -> Result(Nil, String) {
     ),
     #(
       "spur.toml",
-      "name = \"" + name + "\"\nhotspur = \">= 0.1.0 and < 0.2.0\"\nkind = \"runtime\"\nusage = \"\"\"\nlet application = " + name + ".mount(application, \"/" + name + "\")\n\"\"\"\n"
+      "name = \"" + name + "\"\nhotspur = \">= 0.2.0 and < 0.3.0\"\nkind = \"runtime\"\ninstall = \"mount\"\nusage = \"\"\"\n" + name + ".mount(application)\n\"\"\"\n"
     ),
     #(
       "src/" + name + ".pooka",
-      "//// " + title + ", a spur for Hotspur apps.\n\nmodule " + name + "\n\nimport hotspur as app\nimport pooka/http\nimport pooka/list\n\n/// Add this spur's routes to an application, under `base`.\nmount(application: app.Application, base: String) -> app.Application {\n  let mounted = app.Application(\n    list.concat(routes(base), application.routes),\n    application.middleware,\n    application.workers,\n    application.environment,\n    application.welcome_page\n  )\n  match application.html_errors() {\n    True -> mounted\n    False -> mounted.as_api()\n  }\n}\n\n/// This spur's routes, under `base`.\nroutes(base: String) -> List(app.Route) {\n  [app.get(base, fn(_request) { http.text(200, \"Hello from " + name + "\") })]\n}\n"
+      "//// " + title + ", a spur for Hotspur apps.\n\nmodule " + name + "\n\nimport hotspur as app\nimport pooka/http\nimport pooka/list\n\n/// Add this spur's routes to an application, under `/" + name + "`.\n/// `hotspur install " + name + "` writes this call into application.pooka.\nmount(application: app.Application) -> app.Application {\n  mount_at(\"/" + name + "\", application)\n}\n\n/// `mount`, under `base`.\nmount_at(base: String, application: app.Application) -> app.Application {\n  application.with_routes(list.concat(routes(base), application.routes))\n}\n\n/// This spur's routes, under `base`.\nroutes(base: String) -> List(app.Route) {\n  [app.get(base, fn(_request) { http.text(200, \"Hello from " + name + "\") })]\n}\n"
     ),
     #(
       "test/" + name + ".spec.pooka",
-      "module " + name + "_test\n\nimport hotspur as app\nimport " + name + "\nimport pooka/http\n\ntest \"the spur answers under its base\" {\n  let application = app.Application([], [], [], app.Environment.Test, False)\n  let handle = app.handler(" + name + ".mount(application, \"/" + name + "\"))\n  let assert Ok(request) = http.get(\"http://127.0.0.1/" + name + "\")\n  assert handle(request).text() == Ok(\"Hello from " + name + "\")\n}\n"
+      "module " + name + "_test\n\nimport hotspur as app\nimport " + name + "\nimport pooka/http\n\ntest \"the spur answers under its base\" {\n  let application = app.Application([], [], [], app.Environment.Test, False)\n  let handle = app.handler(" + name + ".mount(application))\n  let assert Ok(request) = http.get(\"http://127.0.0.1/" + name + "\")\n  assert handle(request).text() == Ok(\"Hello from " + name + "\")\n}\n"
     ),
     #(
       "README.md",

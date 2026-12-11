@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// The development tools an app has, for the dashboard that lists them.
+////
+//// A spur that adds a tool page registers it when it is mounted in
+//// development; a dashboard such as the backstage spur lists what is
+//// registered. So the dashboard shows only the tools the app installed,
+//// and no spur needs to know about another.
+////
+//// ```pooka
+//// module main
+////
+//// import hotspur/tools
+////
+//// main() {
+////   tools.register(tools.Tool("/docs", "{ }", "API docs", "Browse and try documented endpoints"))
+////   let assert Some(found) = tools.find("/docs")
+////   assert found.title == "API docs"
+////   tools.forget("/docs")
+//// }
+//// ```
+
+module tools
+
+import hotspur/context
+import pooka/list
+
+/// A tool page: where it is, a one-character symbol, its name, and what it
+/// shows.
+class Tool(path: String, symbol: String, title: String, detail: String)
+
+/// Add `tool` to the list, replacing any tool already at its path.
+/// Registering is for startup: every process on the node sees the list.
+register(tool: Tool) -> Nil {
+  let known = registered()
+  let updated = match find(tool.path) {
+    Some(_) -> list.map(known, fn(found: Tool) {
+      match found.path == tool.path {
+        True -> tool
+        False -> found
+      }
+    })
+    None -> list.append(known, tool)
+  }
+  context.set_global("tools", updated)
+}
+
+/// The registered tools, in the order they were first registered.
+registered() -> List(Tool) {
+  match context.global("tools") {
+    Some(found) -> found
+    None -> []
+  }
+}
+
+/// The tool at `path`, if one is registered there.
+find(path: String) -> Option(Tool) {
+  list.find(registered(), fn(found: Tool) { found.path == path })
+}
+
+/// Say where the dashboard that lists the tools is, so tool pages can link
+/// back to it. The backstage spur does this when it is mounted.
+set_dashboard(path: String) -> Nil {
+  context.set_global("tools_dashboard", Some(path))
+}
+
+/// Where the dashboard is, if an app has one.
+dashboard() -> Option(String) {
+  match context.global("tools_dashboard") {
+    Some(found) -> found
+    None -> None
+  }
+}
+
+/// Remove the tool at `path`.
+forget(path: String) -> Nil {
+  context.set_global("tools", list.filter(registered(), fn(found: Tool) {
+    found.path != path
+  }))
+}
