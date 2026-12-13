@@ -3,6 +3,7 @@
 module routes_test
 
 import hotspur
+import hotspur/cli/version
 import pooka/bit_array
 import pooka/http
 import pooka/httpc
@@ -55,7 +56,10 @@ test "the framework page is available only in development" {
   assert string.contains(html, "Welcome to Hotspur")
   assert string.contains(html, "data:image/webp;base64,")
   assert string.contains(html, "<dt>Pooka</dt><dd>")
-  assert string.contains(html, "<dt>Hotspur</dt><dd>0.1.0</dd>")
+  assert string.contains(
+    html,
+    "<dt>Hotspur</dt><dd>" + version.current() + "</dd>"
+  )
   assert string.contains(html, "<dt>Erlang/OTP</dt><dd>")
   assert !string.contains(html, "{{pooka}}")
   assert production.status == 404

@@ -3,6 +3,7 @@
 module spurs_test
 
 import hotspur/cli/spurs.{Entry, Local, Release, Remote, Spur}
+import hotspur/cli/version
 import pooka/file
 import pooka/string
 
@@ -157,11 +158,11 @@ test "a spur says how hotspur install mounts it" {
 test "a new spur can be installed by mounting it" {
   let name = "spur_install_probe"
   let _ = file.delete_all(name)
-  let assert Ok(Nil) = spurs.new_spur(name, "\">= 0.2.0 and < 0.3.0\"")
+  let assert Ok(Nil) = spurs.new_spur(name, "\">= 0.2.0 and < 1.0.0\"")
   let assert Ok(text) = file.read(name + "/spur.toml")
   let assert Ok(about) = spurs.read_manifest(text)
   assert about.install == "mount"
-  assert about.hotspur == ">= 0.2.0 and < 0.3.0"
+  assert about.hotspur == version.compatible(version.current())
   let assert Ok(source) = file.read(name + "/src/" + name + ".pooka")
   assert string.contains(
     source,

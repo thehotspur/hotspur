@@ -24,6 +24,7 @@
 module spurs
 
 import hotspur/cli/mounting
+import hotspur/cli/version
 import pooka/file
 import pooka/http
 import pooka/httpc
@@ -838,7 +839,9 @@ new_spur(name: String, hotspur: String) -> Result(Nil, String) {
     ),
     #(
       "spur.toml",
-      "name = \"" + name + "\"\nhotspur = \">= 0.2.0 and < 0.3.0\"\nkind = \"runtime\"\ninstall = \"mount\"\nusage = \"\"\"\n" + name + ".mount(application)\n\"\"\"\n"
+      "name = \"" + name + "\"\nhotspur = \"" + version.compatible(
+        version.current()
+      ) + "\"\nkind = \"runtime\"\ninstall = \"mount\"\nusage = \"\"\"\n" + name + ".mount(application)\n\"\"\"\n"
     ),
     #(
       "src/" + name + ".pooka",

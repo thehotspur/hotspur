@@ -92,7 +92,7 @@ test "a project made without a checkout depends on Hotspur from Hex" {
     )
     source
   }
-  let expected = "\nhotspur = \">= " + version.current() + " and < 0."
+  let expected = "\nhotspur = \">= " + version.current() + " and < 1.0.0\"\n"
   assert string.contains(manifest(False), expected)
   assert string.contains(manifest(True), expected)
   assert !string.contains(manifest(False), "git = ")

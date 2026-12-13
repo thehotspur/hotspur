@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 - 2026-12-13
 
 - The CLI help is grouped, aligned and coloured with Hotspur's palette: commands in sections, descriptions in one column, and notes wrapped to the terminal's width. Every command answers `--help`, `-h` and `hotspur help COMMAND` the same way, and a group such as `hotspur db` shows its commands. Colour follows `NO_COLOR`, `FORCE_COLOR` and whether output is a terminal.
 - An unknown command says so in one line instead of printing the whole help.
@@ -9,6 +9,7 @@
 - `hotspur/tools`: development tools register a card, and a dashboard lists what is registered, so it shows only the tools an app installed.
 - `Application.with_routes` and `with_middleware` return the same app with other routes or middleware, and keep an API app an API app.
 - `hotspur admin install` mounts the panel in any `app.Ready(...)`, not only a new app's.
+- New apps and spurs depend on Hotspur up to the next major version: `>= 0.2.0 and < 1.0.0` rather than `< 0.3.0`.
 - `install.sh` is executable, so `./install.sh` works from a checkout.
 
 ## 0.1.0

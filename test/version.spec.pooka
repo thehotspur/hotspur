@@ -17,9 +17,9 @@ test "the version matches pooka.toml" {
 
 test "new projects depend on the compatible Hex range" {
   assert version.dependency() == "\"" + version.compatible(version.current()) + "\""
-  assert version.compatible("0.1.0") == ">= 0.1.0 and < 0.2.0"
-  assert version.compatible("0.3.1") == ">= 0.3.1 and < 0.4.0"
-  assert version.compatible("v0.9.0") == ">= 0.9.0 and < 0.10.0"
+  assert version.compatible("0.1.0") == ">= 0.1.0 and < 1.0.0"
+  assert version.compatible("0.3.1") == ">= 0.3.1 and < 1.0.0"
+  assert version.compatible("v0.9.0") == ">= 0.9.0 and < 1.0.0"
   assert version.compatible("1.0.0") == ">= 1.0.0 and < 2.0.0"
   assert version.compatible("1.4.2") == ">= 1.4.2 and < 2.0.0"
 }

@@ -23,7 +23,7 @@ import pooka/time
 
 /// This CLI's version. A test keeps it equal to `pooka.toml`.
 current() -> String {
-  "0.1.0"
+  "0.2.0"
 }
 
 /// The `hotspur = ...` value for a project made by this CLI: the Hex range
@@ -32,14 +32,14 @@ dependency() -> String {
   "\"" + compatible(current()) + "\""
 }
 
-/// The Hex range compatible with `version`. Before 1.0 a minor release may
-/// break the API, so `0.3.1` allows `>= 0.3.1 and < 0.4.0`; from 1.0 on,
-/// `1.4.2` allows `>= 1.4.2 and < 2.0.0`.
+/// The Hex range compatible with `version`: any later release before the
+/// next major version. `0.3.1` allows `>= 0.3.1 and < 1.0.0`, and `1.4.2`
+/// allows `>= 1.4.2 and < 2.0.0`.
 compatible(version: String) -> String {
   match parse(version) {
     Some(#(0, minor, patch)) -> ">= 0." + int.to_string(minor) + "." + int.to_string(
       patch
-    ) + " and < 0." + int.to_string(minor + 1) + ".0"
+    ) + " and < 1.0.0"
     Some(#(major, minor, patch)) -> ">= " + int.to_string(major) + "." + int.to_string(
       minor
     ) + "." + int.to_string(patch) + " and < " + int.to_string(major + 1) + ".0.0"
