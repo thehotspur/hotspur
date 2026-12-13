@@ -110,7 +110,7 @@ jobs:
           cd "$RUNNER_TEMP"
           version=${TAG#v}
           test "$(hotspur --version)" = "hotspur $version"
-          hotspur --help | grep -q 'Create an HTML or JSON API project'
+          hotspur --help | grep -q 'Create, serve and build Hotspur apps'
           if hotspur not_a_command >/dev/null 2>&1; then echo "an unknown command must fail"; exit 1; fi
           hotspur new release_smoke >/dev/null
           grep -qF "hotspur = \">= $version and < " release_smoke/pooka.toml
