@@ -1068,6 +1068,7 @@ _dispatch(
       let default = match #(request.method, request.path) {
         #(http.Get, "/") -> fallback()
         #(http.Get, "/__hotspur/hotspur.js") -> navigation.response()
+        #(http.Get, "/up") | #(http.Head, "/up") -> Some(_up())
         _ -> assets.response(request)
       }
       match default {
@@ -1115,6 +1116,13 @@ _suggest_routes(routes: List(Route), request: http.Request) -> List(String) {
   })
   |> list.unique()
   |> list.take(5)
+}
+
+// The health check answer for `GET /up`: the app is running and serving
+// requests. An app that declares its own `/up` route answers instead, for
+// example to check its database too.
+_up() -> http.Response {
+  http.text(200, "ok\n").with_header("cache-control", "no-store")
 }
 
 _refuse(status: Int, detail: String) -> http.Response {

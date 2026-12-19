@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Every app answers `GET /up` and `HEAD /up` with `200 ok` and `cache-control: no-store`, for load balancers and container health checks. An app that declares its own `/up` route answers instead.
+
 ## 0.2.0 - 2026-12-13
 
 - The CLI help is grouped, aligned and coloured with Hotspur's palette: commands in sections, descriptions in one column, and notes wrapped to the terminal's width. Every command answers `--help`, `-h` and `hotspur help COMMAND` the same way, and a group such as `hotspur db` shows its commands. Colour follows `NO_COLOR`, `FORCE_COLOR` and whether output is a terminal.
