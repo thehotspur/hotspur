@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module health_test
+
+import hotspur
+import pooka/http
+
+test "every app answers GET and HEAD /up with ok, in every environment" {
+  let request = http.default_request().with_path("/up")
+  let production = hotspur.dispatch([], hotspur.Environment.Production, request)
+  let development = hotspur.dispatch(
+    [],
+    hotspur.Environment.Development,
+    request
+  )
+  let head = hotspur.dispatch(
+    [],
+    hotspur.Environment.Production,
+    request.with_method(http.Head())
+  )
+  assert production.status == 200
+  assert production.body == <<"ok\n":utf8>>
+  assert http.find_header(production.headers, "cache-control") == Some(
+    "no-store"
+  )
+  assert development.status == 200
+  assert head.status == 200
+}
+
+test "an app's own /up route answers instead" {
+  let routes = [hotspur.get("/up", fn(_) { http.text(503, "database down\n") })]
+  let response = hotspur.dispatch(
+    routes,
+    hotspur.Environment.Production,
+    http.default_request().with_path("/up")
+  )
+  assert response.status == 503
+}
+
+test "other methods on /up are not answered by the health check" {
+  let response = hotspur.dispatch(
+    [],
+    hotspur.Environment.Production,
+    http.default_request().with_path("/up").with_method(http.Post())
+  )
+  assert response.status == 404
+}
