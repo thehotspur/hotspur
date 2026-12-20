@@ -23,7 +23,7 @@ import pooka/time
 
 /// This CLI's version. A test keeps it equal to `pooka.toml`.
 current() -> String {
-  "0.2.0"
+  "0.3.0"
 }
 
 /// The `hotspur = ...` value for a project made by this CLI: the Hex range
