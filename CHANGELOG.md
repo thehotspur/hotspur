@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-12-20
 
 - Every app answers `GET /up` and `HEAD /up` with `200 ok` and `cache-control: no-store`, for load balancers and container health checks. An app that declares its own `/up` route answers instead.
 
